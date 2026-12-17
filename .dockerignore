@@ -1,0 +1,12 @@
+# User data never belongs in the image: database, workspaces, skills,
+# extensions and the local corpus copy are supplied at runtime instead.
+data/app/
+data/skills/*
+!data/skills/.gitkeep
+data/extensions/*
+!data/extensions/.gitkeep
+data/corpus/
+node_modules/
+public/
+.git/
+.env

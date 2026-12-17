@@ -1,0 +1,15 @@
+# Local corpus copy (pinned by data/corpus-manifest.json; see data/README.md)
+data/corpus/
+# Trusted extension files are local code, never committed
+data/extensions/*
+!data/extensions/.gitkeep
+# Trusted skill files are local content, never committed
+data/skills/*
+!data/skills/.gitkeep
+# Secrets and local environment
+.env
+# Build output
+node_modules/
+dist/
+public/
+data/app/
