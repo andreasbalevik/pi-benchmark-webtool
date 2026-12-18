@@ -13,7 +13,8 @@ import { ErrorBanner, Loading, NativeSelect, PageHeader, clearDraft, loadDraft, 
 type TaskSet = { id: string; name: string; problemIds: string[] };
 type Member = { id: string; name: string };
 type Group = Member & { members: Member[]; provider: string; modelId: string };
-type Draft = { taskSetId: string; groupId: string; presetId: string; iterations: string };
+type Model = { provider: string; id: string; name: string };
+type Draft = { taskSetId: string; groupId: string; presetId: string; iterations: string; model?: string; modelTouched?: boolean };
 
 export default function RunSetupPage({ navigate, params }: { navigate: (p: string) => void; params: URLSearchParams }) {
   const sets = usePolling(() => apiGet<{ items: TaskSet[] }>('/api/task-sets'), 0);
@@ -23,6 +24,10 @@ export default function RunSetupPage({ navigate, params }: { navigate: (p: strin
   const [groupId, setGroupId] = useState(params.get('groupId') ?? draft?.groupId ?? '');
   const [presetId, setPresetId] = useState(params.has('groupId') ? params.get('presetId') ?? '' : draft?.presetId ?? '');
   const [iterations, setIterations] = useState(draft?.iterations ?? '2');
+  const models = usePolling(() => apiGet<{ items: Model[] }>('/api/models'), 0);
+  const [modelChoice, setModelChoice] = useState<string | null>(
+    params.get('model') ?? (draft?.modelTouched ? draft.model ?? '' : null));
+  const [modelRecs, setModelRecs] = useState<{ key: string; items: any[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const submitting = useRef(false);
@@ -48,8 +53,21 @@ export default function RunSetupPage({ navigate, params }: { navigate: (p: strin
   }, [sets.data, groups.data, groupId, taskSetId, selected]);
 
   useEffect(() => {
-    saveDraft('draft-runsetup', { taskSetId, groupId, presetId, iterations });
-  }, [taskSetId, groupId, presetId, iterations]);
+    saveDraft('draft-runsetup', {
+      taskSetId, groupId, presetId, iterations,
+      model: modelChoice ?? '', modelTouched: modelChoice !== null,
+    });
+  }, [taskSetId, groupId, presetId, iterations, modelChoice]);
+
+  useEffect(() => {
+    if (!groupId) return;
+    let cancelled = false;
+    const url = `/api/results/group-models?groupId=${encodeURIComponent(groupId)}${taskSetId ? '&taskSetId=' + encodeURIComponent(taskSetId) : ''}`;
+    apiGet<{ items: any[] }>(url)
+      .then(r => { if (!cancelled) setModelRecs({ key: groupId + '|' + taskSetId, items: r.items ?? [] }); })
+      .catch(() => { if (!cancelled) setModelRecs({ key: groupId + '|' + taskSetId, items: [] }); });
+    return () => { cancelled = true; };
+  }, [groupId, taskSetId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -74,6 +92,18 @@ export default function RunSetupPage({ navigate, params }: { navigate: (p: strin
   const recById = new Map(recItems.map((i: any) => [i.presetId, i]));
   const wellCovered = recItems.filter((i: any) => i.recommendExclude);
   const chosenRec = presetId ? recById.get(presetId) : undefined;
+  const modelsList = models.data?.items ?? [];
+  const modelRecKey = groupId ? groupId + '|' + taskSetId : '';
+  const modelRecItems = modelRecs?.key === modelRecKey ? modelRecs.items : [];
+  const recommendedModel = modelRecItems.find((i: any) => modelsList.some(m => m.provider === i.provider && m.id === i.modelId));
+  const recommendedKey = recommendedModel ? `${recommendedModel.provider}::${recommendedModel.modelId}` : '';
+  const effectiveModel = modelChoice ?? recommendedKey;
+
+  useEffect(() => {
+    if (modelChoice && models.data && !modelsList.some(m => `${m.provider}::${m.id}` === modelChoice)) {
+      setModelChoice('');
+    }
+  }, [models.data, modelChoice, modelsList]);
 
   const ready = Boolean(planned && planned === members.length * (selected?.problemIds.length ?? 0) * n
     && !sets.error && !groups.error && !starting);
@@ -83,8 +113,10 @@ export default function RunSetupPage({ navigate, params }: { navigate: (p: strin
     setStarting(true);
     setError(null);
     try {
+      const sep = effectiveModel.indexOf('::');
       const created = await apiSend<{ id: string }>('/api/jobs', 'POST', {
         taskSetId, iterations: n, ...(presetId ? { presetIds: [presetId] } : { groupId }),
+        ...(sep > 0 ? { provider: effectiveModel.slice(0, sep), modelId: effectiveModel.slice(sep + 2) } : {}),
       });
       clearDraft('draft-runsetup');
       navigate('/jobs/' + created.id);
@@ -116,14 +148,14 @@ export default function RunSetupPage({ navigate, params }: { navigate: (p: strin
       <section className="run-layout">
         <VStack gap={5} padding={5} className="panel">
           <VStack gap={1}>
-            <NativeSelect label="Task set" value={taskSetId} onChange={setTaskSetId}>
+            <NativeSelect label="Task set" value={taskSetId} onChange={id => { setTaskSetId(id); setModelChoice(null); }}>
               <option value="">Choose a task set</option>
               {taskSets.map(s => <option key={s.id} value={s.id}>{s.name} ({s.problemIds.length} tasks)</option>)}
             </NativeSelect>
             {!taskSets.length && <Button label="New task set" icon={<Plus size={16} />} onClick={() => navigate('/task-sets/new')} />}
           </VStack>
           <VStack gap={1}>
-            <NativeSelect label="Configuration group" value={group?.id ?? ''} onChange={id => { setGroupId(id); setPresetId(''); }}>
+            <NativeSelect label="Configuration group" value={group?.id ?? ''} onChange={id => { setGroupId(id); setPresetId(''); setModelChoice(null); }}>
               <option value="" disabled>Choose a group</option>
               {groupItems.map(g => <option value={g.id} key={g.id}>{g.name}</option>)}
             </NativeSelect>
@@ -157,12 +189,30 @@ export default function RunSetupPage({ navigate, params }: { navigate: (p: strin
           <TextInput label="Iterations per task" value={iterations} inputMode="numeric" isDisabled={starting}
             onChange={value => setIterations(value.replace(/[^0-9]/g, ''))}
             description="Use at least two iterations for a ranking." />
+          {group && (
+            <VStack gap={1}>
+              <NativeSelect label="Model" value={effectiveModel} onChange={v => setModelChoice(v)}>
+                <option value="">{`Group model (${group.provider} / ${group.modelId})`}</option>
+                {modelsList.map(m => (
+                  <option key={m.provider + '::' + m.id} value={m.provider + '::' + m.id}>
+                    {m.provider} · {m.name || m.id}
+                  </option>
+                ))}
+              </NativeSelect>
+              {models.error && <Text type="supporting">Model list unavailable — the group model will be used.</Text>}
+              {!modelChoice && recommendedKey && (
+                <Text type="supporting">Most tested model in this group is preselected.</Text>
+              )}
+              <Text type="supporting">A different model starts a new version for every configuration. Run the full task set with at least two iterations, then Fix basis fills any gaps.</Text>
+            </VStack>
+          )}
         </VStack>
         <VStack className="panel" gap={4} padding={5}>
           <Heading level={2}>Run summary</Heading>
           <VStack gap={2} className="tabular">
             {[
               ['Tasks', selected?.problemIds.length], ['Configurations', members.length], ['Iterations', iterations || '—'],
+              ['Model', effectiveModel ? effectiveModel.replace('::', ' / ') : group ? `${group.provider} / ${group.modelId}` : '—'],
             ].map(([label, value]) => (
               <HStack key={label} hAlign="between"><Text color="secondary">{label}</Text><Text>{value ?? '—'}</Text></HStack>
             ))}

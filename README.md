@@ -87,7 +87,11 @@ jobs require explicit reconfirmation before they start again.
    under the extensions directory (only trusted code), Pi packages by
    GitHub URL, and skill directories (each a folder with `SKILL.md`;
    staged into the workspace and passed as `--skill`, while discovered
-   host skills stay disabled). Skills resolve under `BENCH_SKILLS_DIR`
+   host skills stay disabled). For a fair measurement the staged copy drops
+   frontmatter flags that hide a skill from the model
+   (`disable-model-invocation`, `allow_implicit_invocation: false` and
+   spelling variants); the recorded snapshot keeps the original file and
+   hash. Skills resolve under `BENCH_SKILLS_DIR`
    (default `<data-dir>/skills`); point it at your own skills root, for
    example `BENCH_SKILLS_DIR=$HOME/.agents/skills`, and use folder names
    such as `balevikit-developer`. Skill folders may be symlinks to your

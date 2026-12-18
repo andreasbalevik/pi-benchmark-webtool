@@ -293,6 +293,16 @@ body {
 .ranking th:last-child, .ranking .score { width: 7.5rem; text-align: center; padding-right: var(--spacing-8); }
 .ranking tr, .ranking .score { position: relative; }
 .ranking .linked a { color: inherit; text-decoration: none; }
+/* Dashed outline marks a row projected from the currently running job.
+   2px so the dashed edges win over the neighbouring rows' thin solid
+   borders in collapsed-border conflict resolution. */
+.ranking tr.provisional-row th,
+.ranking tr.provisional-row td {
+  border-top: 2px dashed var(--color-text-secondary);
+  border-bottom: 2px dashed var(--color-text-secondary);
+}
+.ranking tr.provisional-row th:first-child { border-left: 2px dashed var(--color-text-secondary); }
+.ranking tr.provisional-row td:last-child { border-right: 2px dashed var(--color-text-secondary); }
 .ranking .linked a::after { content: ''; position: absolute; inset: 0; z-index: 1; }
 .ranking .linked a:focus-visible { outline: none; }
 .ranking .linked a:focus-visible::after { outline: var(--spacing-0-5) solid var(--color-accent); outline-offset: calc(-1 * var(--spacing-1)); }

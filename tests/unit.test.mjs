@@ -1,16 +1,18 @@
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import assert from 'node:assert/strict';
 import { formatTaskText } from '../src/corpus.mjs';
-import { executionIdFor, summarizeExecutions, compareJob, partitionArchivedJobs, skillAndExtensionVersions, taskActivityStats, presetCoverage, skillVersionOrder } from '../src/reports.mjs';
+import { executionIdFor, summarizeExecutions, compareJob, partitionArchivedJobs, skillAndExtensionVersions, taskActivityStats, presetCoverage, skillVersionOrder, exclusionReason } from '../src/reports.mjs';
+import { skillRootUsed } from '../src/pi-runner.mjs';
+import { parseExamples, stubEntry, verifySolution } from '../src/verify.mjs';
 import { inflateRawSync } from 'node:zlib';
 import { zipArchive, crc32 } from '../src/zip.mjs';
-import { dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, versionSource } from '../src/dashboard.mjs';
-import { parseSkillUrl } from '../src/server.mjs';
+import { dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, minimumBasisPlan, groupMinimumBasisPlan, versionSource, projectedComparison } from '../src/dashboard.mjs';
+import { parseSkillUrl, relaxSkillInvocation, newerSources, parseGlobalInstructionsUrl } from '../src/server.mjs';
 
 test('formatter leetcode-task-text/v1 preserves text and sections exactly', () => {
   const problem = {
@@ -141,6 +143,45 @@ test('new singleton groups start with the plain-Pi reference', () => {
   assert.equal(members[0].name, 'Plain Pi (reference)');
   assert.equal(members[0].noExtensions, true);
   assert.equal(members[1].id, first.id);
+  store.close();
+});
+
+test('restart recovery resumes waiting and running jobs and logs job state to a file', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pi-bench-recover-'));
+  const store = new Store(path.join(dir, 'bench.sqlite'));
+  const snapshot = { taskSetId: 'set-1', name: 'Set', items: [{ ordinal: 1, problemId: '1', sha256: 's1' }] };
+  const makeJob = (id, createdAt) => {
+    store.createJob(
+      {
+        id, taskSetId: 'set-1', taskSetSnapshot: snapshot,
+        configSnapshots: [{ snapshotId: id + '-cfg', presetId: 'preset-x', name: 'X' }],
+        conditionManifest: '{}', iterations: 1, plannedCount: 1, createdAt,
+      },
+      [{
+        id: id + '-e1', jobId: id, batchId: id + '-b1', taskOrdinal: 1, problemId: '1',
+        configSnapshotId: id + '-cfg', iteration: 1, inputSha256: 'sha', attempt: 1,
+      }],
+    );
+  };
+  makeJob('job-running', '2026-12-16T00:00:00.000Z');
+  makeJob('job-waiting', '2026-12-16T01:00:00.000Z');
+  store.db.prepare("UPDATE jobs SET status = 'running' WHERE id = 'job-running'").run();
+  store.db.prepare("UPDATE executions SET status = 'running' WHERE id = 'job-running-e1'").run();
+  store.db.prepare("UPDATE jobs SET needs_reconfirm = 1 WHERE id = 'job-waiting'").run();
+
+  store.recoverInterrupted();
+
+  const running = store.getJob('job-running');
+  assert.equal(running.status, 'waiting');
+  assert.equal(running.needsReconfirm, false);
+  assert.equal(store.getExecution('job-running-e1').status, 'interrupted');
+  assert.equal(store.getJob('job-waiting').needsReconfirm, false);
+  assert.equal(store.nextWaitingJob().id, 'job-running');
+
+  const lines = readFileSync(path.join(dir, 'job-log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(lines.some(l => l.event === 'job_created' && l.entityId === 'job-running'));
+  assert.ok(lines.some(l => l.event === 'job_recovered' && l.entityId === 'job-running'));
+  assert.ok(lines.some(l => l.event === 'recovery_complete' && l.resumed === 2));
   store.close();
 });
 
@@ -407,6 +448,33 @@ test('skill versions are labelled by folder hash and keep separate pools', () =>
   assert.equal(bySha['b'.repeat(64)], 2);
 });
 
+test('staged skills drop model-invocation blockers from frontmatter only', () => {
+  const input = [
+    '---',
+    'name: balevikit-guidelines',
+    'description: "Guidelines."',
+    'disable-model-invocation: true',
+    'allow_implicit_invocation: false',
+    'allow-implicit-invocation: false',
+    'license: Balevik',
+    '---',
+    '',
+    '# Goal',
+    'disable-model-invocation: true in body text stays.',
+  ].join('\n');
+  const relaxed = relaxSkillInvocation(input);
+  const frontmatter = relaxed.split('---')[1];
+  assert.ok(!frontmatter.includes('disable-model-invocation'));
+  assert.ok(!frontmatter.includes('allow_implicit_invocation'));
+  assert.ok(!frontmatter.includes('allow-implicit-invocation'));
+  assert.ok(frontmatter.includes('name: balevikit-guidelines'));
+  assert.ok(frontmatter.includes('license: Balevik'));
+  assert.ok(relaxed.includes('disable-model-invocation: true in body text stays.'));
+  assert.equal(relaxSkillInvocation('no frontmatter'), 'no frontmatter');
+  assert.equal(relaxSkillInvocation('---\nname: x\n'), '---\nname: x\n');
+  assert.equal(relaxSkillInvocation('---\nname: x\n---\nbody'), '---\nname: x\n---\nbody');
+});
+
 test('skill GitHub URLs parse to owner, repo, ref and folder', () => {
   assert.deepEqual(parseSkillUrl('https://github.com/andreasbalevik/copilot-skill/blob/main/skills/balevikit-guidelines/SKILL.md'), {
     owner: 'andreasbalevik', repo: 'copilot-skill', ref: 'main',
@@ -418,6 +486,24 @@ test('skill GitHub URLs parse to owner, repo, ref and folder', () => {
   assert.equal(parseSkillUrl('balevikit-developer'), null);
   assert.equal(parseSkillUrl('https://example.com/skills/x'), null);
   assert.equal(parseSkillUrl('https://github.com/andreasbalevik/copilot-skill/blob/main/../etc/SKILL.md'), null);
+});
+
+test('global instructions URLs parse to repo, ref and file path', () => {
+  assert.deepEqual(parseGlobalInstructionsUrl('https://github.com/andreasbalevik/copilot-skill/blob/main/.github/copilot-instructions.md'), {
+    owner: 'andreasbalevik', repo: 'copilot-skill', ref: 'main',
+    filePath: '.github/copilot-instructions.md',
+    repoUrl: 'https://github.com/andreasbalevik/copilot-skill.git',
+    source: 'https://github.com/andreasbalevik/copilot-skill',
+    url: 'https://github.com/andreasbalevik/copilot-skill/blob/main/.github/copilot-instructions.md',
+  });
+  assert.equal(parseGlobalInstructionsUrl('https://github.com/o/r/blob/main/AGENTS.md').filePath, 'AGENTS.md');
+  assert.equal(parseGlobalInstructionsUrl(''), null);
+  assert.equal(parseGlobalInstructionsUrl('https://example.com/AGENTS.md'), null);
+  assert.equal(parseGlobalInstructionsUrl('https://github.com/o/r/tree/main/AGENTS.md'), null);
+  assert.equal(parseGlobalInstructionsUrl('https://github.com/o/r/blob/main/../AGENTS.md'), null);
+  assert.deepEqual(parseGlobalInstructionsUrl('file:///tmp/repo#AGENTS.md'), {
+    repoUrl: '/tmp/repo', ref: null, filePath: 'AGENTS.md', source: '/tmp/repo', url: 'file:///tmp/repo#AGENTS.md',
+  });
 });
 
 test('comparison preview: running job reports partial figures without normalization', () => {
@@ -678,12 +764,283 @@ test('Equalization plan finds the tests a preset version lacks in a shared task 
   const plan = equalizationPlan([first, second], [dashboardGroup], 'group-a', 'preset-Candidate');
   assert.deepEqual(plan.entries.map(e => [e.version, e.missingCount]), [[2, 1]]);
   assert.deepEqual(plan.entries[0].missing, [{ ordinal: 1, iteration: 2 }]);
+  assert.equal(plan.entries[0].recommended, true);
+  assert.equal(plan.entries[0].reason, 'newest');
   const source = versionSource([first, second], [dashboardGroup], 'group-a', 'preset-Candidate',
     plan.entries[0].versionId, plan.entries[0].setKey);
   assert.equal(source.snapshot.name, 'Candidate');
   assert.equal(source.snapshot.presetId, 'preset-Candidate');
   assert.equal(source.taskSetSnapshot.items.length, 1);
   assert.equal(source.taskSetId, 'set-hard');
+});
+
+test('Equalization plan skips outdated versions but keeps newest and close ones', () => {
+  const withIter3 = job => {
+    job.executions.push(...job.executions.filter(e => e.iteration === 2).map(e => ({ ...e, id: e.id + '-3', iteration: 3 })));
+    return job;
+  };
+  // Close contest: v1 is mid-ranked in a comparable ranking, v3 is newest.
+  const closePlan = equalizationPlan([
+    dashboardJob('a', 1, 4500),
+    withIter3(dashboardJob('b', 2, 9000)),
+    dashboardJob('c', 3, 4000),
+  ], [dashboardGroup], 'group-a', 'preset-Candidate');
+  assert.deepEqual(closePlan.entries.map(e => [e.version, e.recommended, e.reason]),
+    [[1, true, 'close'], [3, true, 'newest']]);
+
+  // Clearly worst and superseded: v1 ranks last by a wide margin.
+  const outdatedPlan = equalizationPlan([
+    dashboardJob('a', 1, 9000),
+    withIter3(dashboardJob('b', 2, 4000)),
+    dashboardJob('c', 3, 5000),
+  ], [dashboardGroup], 'group-a', 'preset-Candidate');
+  assert.deepEqual(outdatedPlan.entries.map(e => [e.version, e.recommended, e.reason]),
+    [[1, false, 'outdated'], [3, true, 'newest']]);
+
+  // Not comparable at all: only the newest version is worth equalizing.
+  const sparse = [dashboardJob('a', 1, 10000), dashboardJob('b', 2, 5000), dashboardJob('c', 3, 1000)];
+  sparse[0].executions = sparse[0].executions.filter(e => e.iteration === 1);
+  sparse[2].executions = sparse[2].executions.filter(e => e.iteration === 1);
+  const sparsePlan = equalizationPlan(sparse, [dashboardGroup], 'group-a', 'preset-Candidate');
+  assert.deepEqual(sparsePlan.entries.map(e => [e.version, e.recommended, e.reason]),
+    [[1, false, 'outdated'], [3, true, 'newest']]);
+});
+
+test('versionSource finds the version snapshot and task set independently', () => {
+  const jobs = [
+    dashboardJob('a', 1, 1000),
+    dashboardJob('c', 3, 500, 'unmatched'),
+  ];
+  const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate');
+  const newest = plan.versions.find(v => v.isNewest);
+  const source = versionSource(jobs, [dashboardGroup], 'group-a', 'preset-Candidate', newest.versionId, plan.primarySet.setKey);
+  assert.ok(source, 'snapshot for a version measured in another task set must be found');
+  assert.equal(source.snapshot.presetId, 'preset-Candidate');
+  assert.equal(source.taskSetSnapshot.taskSetId, 'set-hard');
+});
+
+test('Dashboard shows the newest version beside the representative with shared-test delta', () => {
+  const first = dashboardJob('a', 1, 1000);
+  const second = dashboardJob('b', 2, 2000);
+  second.executions = second.executions.filter(e => e.iteration === 2);
+  const [group] = dashboardResults([first, second], [dashboardGroup], 'group-a');
+  const candidate = group.overall.rows.find(r => r.id === 'preset-Candidate');
+  assert.equal(candidate.version, 1);
+  assert.equal(candidate.newest.version, 2);
+  assert.equal(candidate.newest.sharedExecutions, 1);
+  assert.equal(candidate.newest.deltaPct, 100);
+
+  const disjoint = dashboardJob('b', 2, 2000, 'unmatched');
+  disjoint.executions = disjoint.executions.filter(e => e.iteration === 1);
+  const [disjointGroup] = dashboardResults([dashboardJob('a', 1, 1000), disjoint], [dashboardGroup], 'group-a');
+  const disjointCandidate = disjointGroup.overall.rows.find(r => r.id === 'preset-Candidate');
+  assert.equal(disjointCandidate.newest.version, 2);
+  assert.equal(disjointCandidate.newest.sharedExecutions, 0);
+  assert.equal(disjointCandidate.newest.deltaPct, null);
+});
+
+test('Minimum basis picks the strongest task set and only iteration 1-2 gaps', () => {
+  const third = dashboardJob('c', 3, 500, 'unmatched');
+  third.executions = third.executions.filter(e => e.iteration === 1);
+  const jobs = [
+    dashboardJob('a', 1, 1000),
+    dashboardJob('b', 2, 7000),
+    third,
+  ];
+  const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate');
+  assert.equal(plan.primarySet.taskCount, 1);
+  assert.equal(plan.newestVersion, 3);
+  const byVersion = Object.fromEntries(plan.versions.map(v => [v.version, v]));
+  assert.equal(byVersion[1].coveragePct, 100);
+  assert.equal(byVersion[1].missingCount, 0);
+  assert.equal(byVersion[3].coveragePct, 0);
+  assert.equal(byVersion[3].isNewest, true);
+  assert.deepEqual(byVersion[3].missing, [{ ordinal: 1, iteration: 1 }, { ordinal: 1, iteration: 2 }]);
+
+  const groupPlan = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a');
+  assert.equal(groupPlan.primarySet.taskCount, 1);
+  const byPreset = Object.fromEntries(groupPlan.presets.map(p => [p.presetId, p]));
+  assert.equal(byPreset['preset-ref'].coveragePct, 100);
+  assert.equal(byPreset['preset-Candidate'].version, 3);
+  assert.equal(byPreset['preset-Candidate'].coveragePct, 0);
+  assert.equal(byPreset['preset-Candidate'].missingCount, 2);
+});
+
+test('Minimum basis gives an unmeasured group configuration the group basis', () => {
+  const group = {
+    id: 'group-a', name: 'Group A',
+    members: [{ id: 'preset-ref' }, { id: 'preset-Candidate' }, { id: 'preset-new', name: 'Newby' }],
+  };
+  const jobs = [dashboardJob('a', 1, 1000), dashboardJob('b', 2, 7000)];
+
+  const plan = minimumBasisPlan(jobs, [group], 'group-a', 'preset-new');
+  assert.equal(plan.primarySet.taskCount, 1);
+  assert.equal(plan.versions.length, 1);
+  assert.equal(plan.versions[0].versionId, null);
+  assert.equal(plan.versions[0].unmeasured, true);
+  assert.equal(plan.versions[0].coveragePct, 0);
+  assert.deepEqual(plan.versions[0].missing, [{ ordinal: 1, iteration: 1 }, { ordinal: 1, iteration: 2 }]);
+
+  const groupPlan = groupMinimumBasisPlan(jobs, [group], 'group-a');
+  const fresh = groupPlan.presets.find(p => p.presetId === 'preset-new');
+  assert.equal(fresh.unmeasured, true);
+  assert.equal(fresh.presetName, 'Newby');
+  assert.equal(fresh.missingCount, 2);
+
+  const source = versionSource(jobs, [group], 'group-a', 'preset-new', null, plan.primarySet.setKey);
+  assert.equal(source.snapshot, null);
+  assert.equal(source.taskSetSnapshot.taskSetId, 'set-hard');
+});
+
+test('Minimum basis references queued jobs that cover the gaps', () => {
+  const first = dashboardJob('a', 1, 1000);
+  const second = dashboardJob('b', 2, 7000);
+  second.executions = second.executions.filter(e => e.iteration === 1);
+  const third = dashboardJob('c', 3, 500);
+  third.executions = third.executions.filter(e => e.iteration === 1);
+  const pending = dashboardJob('p', 2, 7000);
+  pending.status = 'waiting';
+  pending.executions = pending.executions.filter(e => e.iteration === 2).map(e => ({ ...e, status: 'planned' }));
+  const jobs = [first, second, third, pending];
+
+  const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate');
+  const v2 = plan.versions.find(v => v.version === 2);
+  assert.equal(v2.missingCount, 1);
+  assert.equal(v2.pendingCount, 1);
+  assert.deepEqual(v2.pendingJobIds, ['p']);
+  const v1 = plan.versions.find(v => v.version === 1);
+  assert.equal(v1.missingCount, 0);
+  assert.equal(v1.pendingCount, 0);
+  // A pending job for v2 must not count toward v3's gap on the same slot.
+  const v3 = plan.versions.find(v => v.version === 3);
+  assert.equal(v3.missingCount, 1);
+  assert.equal(v3.pendingCount, 0);
+  assert.deepEqual(v3.pendingJobIds, []);
+
+  const groupPlan = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a');
+  const candidate = groupPlan.presets.find(p => p.presetId === 'preset-Candidate');
+  assert.equal(candidate.version, 3);
+  assert.equal(candidate.pendingCount, 0);
+  assert.deepEqual(candidate.pendingJobIds, []);
+});
+
+test('A different model starts a new version for the same configuration', () => {
+  const first = dashboardJob('a', 1, 1000);
+  const otherModel = dashboardJob('b', 1, 2000);
+  otherModel.configSnapshots[1].modelId = 'fake/other';
+  const jobs = [first, otherModel];
+
+  const [group] = dashboardResults(jobs, [dashboardGroup], 'group-a');
+  const candidate = group.overall.rows.find(r => r.id === 'preset-Candidate');
+  assert.equal(candidate.versions.rows.length, 2);
+  assert.equal(candidate.version, 1);
+  assert.equal(candidate.newest.version, 2);
+  assert.equal(candidate.newest.modelId, 'fake/other');
+
+  const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate');
+  assert.equal(plan.newestVersion, 2);
+  const newest = plan.versions.find(v => v.isNewest);
+  assert.equal(newest.modelId, 'fake/other');
+  assert.equal(newest.coveragePct, 100);
+  assert.deepEqual(newest.missing, []);
+  const firstVersion = plan.versions.find(v => v.version === 1);
+  assert.equal(firstVersion.modelId, 'fake/m');
+});
+
+test('newerSources flags sources whose current commit moved', () => {
+  const current = new Map([['https://github.com/o/r', 'bbb'], ['https://github.com/o/s', 'ccc']]);
+  assert.deepEqual(newerSources(current, [{ source: 'https://github.com/o/r', commit: 'BBB' }, { source: 'https://github.com/o/s', commit: 'aaa' }]), ['https://github.com/o/s']);
+  assert.deepEqual(newerSources(current, []), ['https://github.com/o/r', 'https://github.com/o/s']);
+  assert.deepEqual(newerSources(new Map(), [{ source: 'x', commit: 'y' }]), []);
+});
+
+test('skillRootUsed detects SKILL.md loads but not directory listings', () => {
+  const roots = ['/ws/.bench/skills/ponytail'];
+  const rec = (toolName, args) => ({ type: 'tool_execution_start', toolCallId: '1', toolName, args });
+  assert.deepEqual(skillRootUsed(rec('read', { path: '/ws/.bench/skills/ponytail/SKILL.md' }), roots), ['ponytail']);
+  assert.deepEqual(skillRootUsed(rec('bash', { command: 'cat .bench/skills/ponytail/SKILL.md' }), roots), ['ponytail']);
+  assert.deepEqual(skillRootUsed(rec('bash', { command: 'ls .bench/skills/ponytail' }), roots), []);
+  assert.deepEqual(skillRootUsed(rec('read', { path: '/ws/solution.py' }), roots), []);
+  assert.deepEqual(skillRootUsed({ type: 'tool_execution_end', toolName: 'read', args: { path: '/ws/.bench/skills/ponytail/SKILL.md' } }, roots), []);
+});
+
+test('exclusionReason flags executions whose configured skill was never loaded', () => {
+  const item = { sha256: 'sha1' };
+  const base = { status: 'succeeded', inputProof: true, inputSha256: 'sha1', durationMs: 100 };
+  assert.equal(exclusionReason({ ...base, qualityStats: { skillRootsExpected: ['ponytail'], skillRootsLoaded: [] } }, item), 'skill_not_used');
+  assert.equal(exclusionReason({ ...base, qualityStats: { skillRootsExpected: ['ponytail'], skillRootsLoaded: ['ponytail'] } }, item), null);
+  assert.equal(exclusionReason(base, item), null);
+  assert.equal(exclusionReason({ ...base, status: 'failed', qualityStats: { skillRootsExpected: ['a'], skillRootsLoaded: [] } }, item), 'skill_not_used');
+});
+
+test('example parsing and stub entry extraction handle LeetCode formats', () => {
+  const problem = {
+    examples: [
+      { example_num: 1, example_text: 'Input: nums = [2,7,11,15], target = 9\nOutput: [0,1]\nExplanation: sum' },
+      { example_num: 2, example_text: 'Input: s = "a,b", p = "x*y"\nOutput: true' },
+    ],
+    code_snippets: { python3: 'class Solution:\n    def twoSum(self, nums: List[int], target: int) -> List[int]:\n        pass\n' },
+  };
+  const parsed = parseExamples(problem);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0].inputs, [{ name: 'nums', value: [2, 7, 11, 15] }, { name: 'target', value: 9 }]);
+  assert.deepEqual(parsed[0].output, [0, 1]);
+  assert.deepEqual(parsed[1].inputs, [{ name: 's', value: 'a,b' }, { name: 'p', value: 'x*y' }]);
+  assert.equal(parsed[1].output, true);
+  assert.deepEqual(stubEntry(problem), { className: 'Solution', method: 'twoSum', params: ['nums', 'target'] });
+  assert.equal(stubEntry({ code_snippets: { python3: 'class C:\n    def __init__(self):\n        pass\n    def f(self): pass\n' } }), null);
+});
+
+test('verifySolution passes correct solutions and fails wrong ones', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pi-bench-verify-'));
+  const problem = {
+    examples: [{ example_num: 1, example_text: 'Input: nums = [2,7,11,15], target = 9\nOutput: [0,1]' }],
+    code_snippets: { python3: 'class Solution:\n    def solve(self, nums: List[int], target: int) -> List[int]:\n        pass\n' },
+  };
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(path.join(dir, 'solution.py'), 'class Solution:\n    def solve(self, nums, target):\n        seen = {}\n        for i, v in enumerate(nums):\n            if target - v in seen:\n                return [seen[target - v], i]\n            seen[v] = i\n        return []\n');
+  const ok = await verifySolution({ workspaceDir: dir, problem });
+  assert.equal(ok.status, 'passed');
+  assert.equal(ok.passed, 1);
+
+  writeFileSync(path.join(dir, 'solution.py'), 'class Solution:\n    def solve(self, nums, target):\n        return []\n');
+  const bad = await verifySolution({ workspaceDir: dir, problem });
+  assert.equal(bad.status, 'failed');
+  assert.equal(bad.passed, 0);
+
+  writeFileSync(path.join(dir, 'solution.py'), 'class Solution(:\n');
+  const broken = await verifySolution({ workspaceDir: dir, problem });
+  assert.equal(broken.status, 'failed');
+
+  const { rmSync } = await import('node:fs');
+  rmSync(path.join(dir, 'solution.py'));
+  const missing = await verifySolution({ workspaceDir: dir, problem });
+  assert.equal(missing.status, 'unverifiable');
+});
+
+test('Projected comparison ranks the running job against finished results', () => {
+  const first = dashboardJob('a', 1, 1000);
+  const second = dashboardJob('b', 2, 7000);
+  const running = dashboardJob('p', 2, 6000);
+  running.status = 'running';
+  running.executions = running.executions.map(e =>
+    (e.iteration === 2 ? { ...e, status: 'planned', durationMs: undefined } : e));
+  const projection = projectedComparison([first, second, running], [dashboardGroup], 'group-a', 'p');
+  assert.equal(projection.setName, 'Hard');
+  assert.equal(projection.job.succeeded, 2);
+  assert.equal(projection.job.planned, 4);
+
+  const provisional = projection.rows.filter(r => r.provisional);
+  assert.equal(provisional.length, 2);
+  const candidateProv = provisional.find(r => r.preset === 'preset-Candidate');
+  assert.equal(candidateProv.version, 2);
+  assert.equal(typeof candidateProv.place, 'number');
+  assert.equal(typeof candidateProv.score, 'number');
+
+  const solid = projection.rows.filter(r => !r.provisional);
+  assert.equal(solid.length, 1);
+  assert.equal(solid[0].version, 1);
+  assert.equal(projection.winnerId, null);
 });
 
 test('Group equalization plan brings a newest version up to the representatives basis', () => {
@@ -702,6 +1059,28 @@ test('firstIterationPerTask keeps one iteration per missing test', () => {
     { ordinal: 2, iteration: 1 }, { ordinal: 1, iteration: 3 },
   ]), [{ ordinal: 1, iteration: 2 }, { ordinal: 2, iteration: 1 }]);
   assert.deepEqual(firstIterationPerTask([]), []);
+});
+
+test('Dashboard groups results by task difficulty across task sets', () => {
+  const withSecondTask = job => {
+    job.taskSetSnapshot.items.push({ ordinal: 2, problemId: '9999', title: 'Second', sha256: 'sha-task-2' });
+    job.executions.push(...job.executions.map(e => ({ ...e, id: e.id + '-t2', taskOrdinal: 2, problemId: '9999', inputSha256: 'sha-task-2' })));
+    return job;
+  };
+  const jobs = [withSecondTask(dashboardJob('a', 1, 1000)), withSecondTask(dashboardJob('b', 2, 7000))];
+  const difficultyOf = pid => pid === '9999' ? 'Hard' : 'Easy';
+
+  const [group] = dashboardResults(jobs, [dashboardGroup], 'group-a', difficultyOf);
+  assert.deepEqual(group.difficulties.map(d => d.difficulty), ['Easy', 'Hard']);
+  assert.deepEqual(group.difficulties.map(d => d.taskCount), [1, 1]);
+  for (const d of group.difficulties) {
+    assert.equal(d.report.rows.length, 2);
+    assert.equal(d.report.winnerId, 'preset-Candidate');
+    assert.equal(d.report.comparable, true);
+  }
+
+  const [plain] = dashboardResults(jobs, [dashboardGroup], 'group-a');
+  assert.equal(plain.difficulties, undefined);
 });
 
 test('Dashboard withholds wins for disjoint inputs, incomplete attempts and single iterations', () => {

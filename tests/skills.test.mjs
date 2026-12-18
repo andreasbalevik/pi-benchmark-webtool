@@ -1,6 +1,10 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+
+const execFileAsync = promisify(execFile);
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -99,6 +103,15 @@ test('buildPiArgs omits --no-context-files only when includeContextFiles is set'
   assert.ok(withGlobal.includes('--no-skills'));
 });
 
+test('buildPiArgs appends the staged global instructions file', () => {
+  const base = { provider: 'fake', modelId: 'fake/model-a', noExtensions: false, noBuiltinTools: false };
+  assert.ok(!buildPiArgs(base).includes('--append-system-prompt'));
+  const withFile = buildPiArgs(base, [], [], '/ws/.bench/global-instructions.md');
+  const at = withFile.indexOf('--append-system-prompt');
+  assert.ok(at >= 0);
+  assert.equal(withFile[at + 1], '/ws/.bench/global-instructions.md');
+});
+
 test('preset includeContextFiles defaults to false and round-trips', async () => {
   const plain = await api('POST', '/api/presets', { name: 'NoGlobal', provider: 'fake', modelId: 'fake/model-a' });
   assert.equal(plain.json.includeContextFiles, false);
@@ -141,15 +154,61 @@ test('job snapshot records staged skill files with digests', async () => {
   assert.equal(preset.status, 201, JSON.stringify(preset.json));
   assert.deepEqual(preset.json.skillPaths, ['ponytail']);
 
+  process.env.FAKE_PI_READ_SKILL = '1';
+  try {
+    const job = await api('POST', '/api/jobs', { taskSetId, presetIds: [preset.json.id], iterations: 1 });
+    assert.equal(job.status, 201, JSON.stringify(job.json));
+    const finished = await waitForJob(job.json.id);
+    assert.equal(finished.job.status, 'completed');
+
+    const config = finished.configurations[0];
+    const paths = (config.skills ?? []).map((f) => f.path).sort();
+    assert.deepEqual(paths, ['ponytail/SKILL.md', 'ponytail/references/guide.md']);
+    const skillMd = config.skills.find((f) => f.path === 'ponytail/SKILL.md');
+    assert.equal(skillMd.sha256, createHash('sha256').update(skillMd.content).digest('hex'));
+    assert.ok(config.conditionManifest.includes(skillMd.sha256));
+  } finally {
+    delete process.env.FAKE_PI_READ_SKILL;
+  }
+});
+
+test('global instructions file is frozen into the run snapshot', async () => {
+  const repoDir = path.join(tmp, 'instructions-repo');
+  await mkdir(repoDir, { recursive: true });
+  const content = '# Agent instructions\n\nAlways write tests first.\n';
+  await writeFile(path.join(repoDir, 'AGENTS.md'), content);
+  const git = (args) => execFileAsync('git', ['-C', repoDir, '-c', 'user.email=test@example.com', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false', ...args]);
+  await git(['init']);
+  await git(['add', 'AGENTS.md']);
+  await git(['commit', '-m', 'instructions']);
+  const url = `file://${repoDir}#AGENTS.md`;
+
+  const bad = await api('POST', '/api/presets', {
+    name: 'BadGlobalUrl', provider: 'fake', modelId: 'fake/model-a',
+    globalInstructionsUrl: 'https://example.com/AGENTS.md',
+  });
+  assert.equal(bad.status, 400, JSON.stringify(bad.json));
+
+  const preset = await api('POST', '/api/presets', {
+    name: 'WithGlobalFile', provider: 'fake', modelId: 'fake/model-a', globalInstructionsUrl: url,
+  });
+  assert.equal(preset.status, 201, JSON.stringify(preset.json));
+  assert.equal(preset.json.globalInstructionsUrl, url);
+
+  const plain = await api('POST', '/api/presets', { name: 'NoGlobalFile', provider: 'fake', modelId: 'fake/model-a' });
+  assert.equal(plain.json.globalInstructionsUrl, '');
+
   const job = await api('POST', '/api/jobs', { taskSetId, presetIds: [preset.json.id], iterations: 1 });
   assert.equal(job.status, 201, JSON.stringify(job.json));
   const finished = await waitForJob(job.json.id);
   assert.equal(finished.job.status, 'completed');
 
-  const config = finished.configurations[0];
-  const paths = (config.skills ?? []).map((f) => f.path).sort();
-  assert.deepEqual(paths, ['ponytail/SKILL.md', 'ponytail/references/guide.md']);
-  const skillMd = config.skills.find((f) => f.path === 'ponytail/SKILL.md');
-  assert.equal(skillMd.sha256, createHash('sha256').update(skillMd.content).digest('hex'));
-  assert.ok(config.conditionManifest.includes(skillMd.sha256));
+  const gi = finished.configurations[0].globalInstructions;
+  assert.ok(gi, 'snapshot carries the frozen global instructions');
+  assert.equal(gi.content, content);
+  assert.equal(gi.path, 'AGENTS.md');
+  assert.equal(gi.url, url);
+  assert.match(gi.commit, /^[a-f0-9]{40}$/);
+  assert.equal(gi.sha256, createHash('sha256').update(content).digest('hex'));
+  assert.ok(finished.configurations[0].conditionManifest.includes(gi.sha256));
 });

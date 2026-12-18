@@ -257,19 +257,19 @@ export function HelpDialog({ isOpen, onClose }: { isOpen: boolean; onClose: () =
 }
 
 export function ConfirmDialog({
-  isOpen, title, body, confirmLabel, onCancel, onConfirm,
+  isOpen, title, body, confirmLabel, onCancel, onConfirm, isBusy = false,
 }: {
   isOpen: boolean; title: string; body: string; confirmLabel: string;
-  onCancel: () => void; onConfirm: () => void;
+  onCancel: () => void; onConfirm: () => void; isBusy?: boolean;
 }) {
   return (
-    <Dialog isOpen={isOpen} onOpenChange={(open) => { if (!open) onCancel(); }} purpose="form">
+    <Dialog isOpen={isOpen} onOpenChange={(open) => { if (!open && !isBusy) onCancel(); }} purpose="form">
       <VStack gap={3}>
         <Heading level={2}>{title}</Heading>
         <Text type="body">{body}</Text>
         <HStack gap={2} hAlign="end">
-          <Button label="Cancel" variant="secondary" onClick={onCancel} />
-          <Button label={confirmLabel} variant="destructive" onClick={onConfirm} />
+          <Button label="Cancel" variant="secondary" isDisabled={isBusy} onClick={onCancel} />
+          <Button label={confirmLabel} variant="destructive" isLoading={isBusy} onClick={onConfirm} />
         </HStack>
       </VStack>
     </Dialog>

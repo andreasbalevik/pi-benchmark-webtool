@@ -10,7 +10,7 @@ import { ConfirmDialog, EmptyNotice, ErrorBanner, Loading, PageHeader, usePollin
 
 export type Definition = {
   id: string; name: string; packages: { source: string }[]; skillPaths: string[]; extensionPaths: string[];
-  noExtensions: boolean; noBuiltinTools: boolean; includeContextFiles: boolean;
+  noExtensions: boolean; noBuiltinTools: boolean; includeContextFiles: boolean; globalInstructionsUrl: string;
 };
 export type Group = {
   id: string; name: string; description: string; provider: string; modelId: string;

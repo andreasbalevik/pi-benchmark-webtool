@@ -30,6 +30,12 @@ function completePrompt(message, aborted, fail = false) {
       : { role: 'assistant', content: [{ type: 'text', text: 'fake solution\n' }], stopReason: 'stop', usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 13, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
   if (!aborted) {
     try { writeFileSync(path.join(process.cwd(), 'solution.txt'), 'fake solution file\n'); } catch { /* ignore */ }
+    if (process.env.FAKE_PI_SOLUTION === 'correct' || process.env.FAKE_PI_SOLUTION === 'wrong') {
+      const body = process.env.FAKE_PI_SOLUTION === 'correct'
+        ? 'class Solution:\n    def solve(self, nums, target):\n        seen = {}\n        for i, v in enumerate(nums):\n            if target - v in seen:\n                return [seen[target - v], i]\n            seen[v] = i\n        return []\n'
+        : 'class Solution:\n    def solve(self, nums, target):\n        return []\n';
+      try { writeFileSync(path.join(process.cwd(), 'solution.py'), body); } catch { /* ignore */ }
+    }
   }
   send({ type: 'agent_start' });
   send({ type: 'turn_start' });
@@ -39,6 +45,13 @@ function completePrompt(message, aborted, fail = false) {
   send({ type: 'message_update', usage: assistantMessage.usage, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: assistantMessage.content[0]?.text ?? '' } });
   send({ type: 'message_end', message: assistantMessage });
   send({ type: 'turn_end', message: assistantMessage, toolResults: [] });
+  if (!aborted && !fail && process.env.FAKE_PI_READ_SKILL === '1') {
+    const skillArg = args.includes('--skill') ? args[args.indexOf('--skill') + 1] : null;
+    if (skillArg) {
+      send({ type: 'tool_execution_start', toolCallId: 'skill-read', toolName: 'read', args: { path: skillArg + '/SKILL.md' } });
+      send({ type: 'tool_execution_end', toolCallId: 'skill-read', toolName: 'read', isError: false, result: {} });
+    }
+  }
   send({ type: 'agent_end', messages: [userMessage, assistantMessage], willRetry: false });
   send({ type: 'agent_settled', aborted });
 }

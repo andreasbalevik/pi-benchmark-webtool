@@ -206,8 +206,12 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
                 ) : null}
               </VStack>
             ) : null}
-            {configuration?.includeContextFiles ? (
-              <Text type="supporting">Global instruction: on (context files loaded)</Text>
+            {configuration?.globalInstructions ? (
+              <Text type="supporting">
+                Global instructions: {configuration.globalInstructions.path} · commit {(configuration.globalInstructions.commit ?? '').slice(0, 12)} (frozen)
+              </Text>
+            ) : configuration?.includeContextFiles ? (
+              <Text type="supporting">Global instruction: on (host context files loaded)</Text>
             ) : null}
             <Text type="supporting">
               Usage: tokens {execution.usage?.totalTokens ?? 'unavailable'} · cost{' '}
@@ -222,6 +226,12 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
             {execution.qualityStats ? (
               <Text type="supporting">
                 Solution size: {execution.qualityStats.solutionLoc} lines{execution.qualityStats.files?.length ? ` (${execution.qualityStats.files.map((f: any) => f.path).join(', ')})` : ''}
+                {execution.qualityStats.skillRootsExpected?.length
+                  ? ` · Skills loaded: ${(execution.qualityStats.skillRootsLoaded ?? []).join(', ') || 'none'} of ${execution.qualityStats.skillRootsExpected.join(', ')}`
+                  : ''}
+                {execution.qualityStats.verification
+                  ? ` · Verification: ${execution.qualityStats.verification.status} (${execution.qualityStats.verification.passed}/${execution.qualityStats.verification.total} examples)`
+                  : ''}
               </Text>
             ) : null}
           </VStack>

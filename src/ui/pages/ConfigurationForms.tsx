@@ -142,6 +142,44 @@ function Sources({ label, paths, placeholder, change }: {
   </VStack>;
 }
 
+function decoded(segment: string): string {
+  try { return decodeURIComponent(segment); } catch { return segment; }
+}
+function skillNameFromPath(raw: string): string {
+  const path = raw.trim().split(/[?#]/)[0].replace(/\/+$/, '');
+  const inSkills = path.match(/\/skills\/([^/]+)/);
+  if (inSkills) return decoded(inSkills[1]);
+  const parts = path.split('/').filter(Boolean);
+  let last = parts.at(-1) ?? '';
+  if (/skill\.md$/i.test(last)) last = parts.at(-2) ?? '';
+  return decoded(last.replace(/\.md$/i, ''));
+}
+function extensionNameFromSource(raw: string): string {
+  let source = raw.trim().split(/[?#]/)[0].replace(/\/+$/, '').replace(/\.git$/i, '');
+  if (source.includes('://')) {
+    try { source = new URL(source).pathname; } catch { /* keep raw path */ }
+  } else if (source.startsWith('git@') && source.includes(':')) {
+    source = source.slice(source.indexOf(':') + 1);
+  }
+  const parts = source.split('/').filter(Boolean);
+  return decoded((parts.at(-1) ?? '').replace(/\.git$/i, ''));
+}
+function deriveDefaultName(def: Definition): string {
+  for (const path of def.skillPaths) {
+    const name = skillNameFromPath(path);
+    if (name) return 'Pi + ' + name;
+  }
+  for (const pkg of def.packages) {
+    const name = extensionNameFromSource(pkg.source);
+    if (name) return 'Pi + ' + name;
+  }
+  for (const path of def.extensionPaths) {
+    const name = skillNameFromPath(path);
+    if (name) return 'Pi + ' + name;
+  }
+  return '';
+}
+
 export function PresetFormPage({ presetId, initialGroupId, navigate }: {
   presetId: string | null; initialGroupId: string; navigate: Navigate;
 }) {
@@ -149,22 +187,38 @@ export function PresetFormPage({ presetId, initialGroupId, navigate }: {
   const [form, setForm] = useState<Definition | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
   const key = 'library-new';
   const back = initialGroupId ? groupList + (initialGroupId === 'new' ? '/new' : '/' + initialGroupId + '/edit') : '/configurations';
   useEffect(() => {
     if (!data || form) return;
-    const value = presetId ? data.items.find(d => d.id === presetId) : loadDraft<Definition>(key) ?? {
-      id: '', name: '', packages: [], skillPaths: [], extensionPaths: [], noExtensions: true, noBuiltinTools: false, includeContextFiles: false,
+    const draft = presetId ? undefined : loadDraft<Definition & { nameTouched?: boolean }>(key);
+    const value = presetId ? data.items.find(d => d.id === presetId) : draft ?? {
+      id: '', name: '', packages: [], skillPaths: [], extensionPaths: [], noExtensions: true, noBuiltinTools: false, includeContextFiles: false, globalInstructionsUrl: '',
     };
-    if (value) setForm(value);
-    else setError('Configuration not found.');
+    if (value) {
+      setForm(value);
+      if (draft) setNameTouched(Boolean(draft.nameTouched));
+    } else setError('Configuration not found.');
   }, [data, form, presetId]);
   if (loadError || (!form && error)) return <ErrorBanner error={loadError ?? error} onRetry={reload} />;
   if (!form) return <Loading />;
   const change = (patch: Partial<Definition>) => {
     const next = { ...form, ...patch };
     setForm(next);
-    if (!presetId) saveDraft(key, next);
+    if (!presetId) saveDraft(key, { ...next, nameTouched });
+  };
+  const changeSources = (patch: Partial<Definition>) => {
+    const next = { ...form, ...patch };
+    if (!presetId && !nameTouched) next.name = deriveDefaultName(next);
+    setForm(next);
+    if (!presetId) saveDraft(key, { ...next, nameTouched });
+  };
+  const changeName = (name: string) => {
+    const next = { ...form, name };
+    setForm(next);
+    setNameTouched(true);
+    if (!presetId) saveDraft(key, { ...next, nameTouched: true });
   };
   const finish = (id?: string) => {
     if (!presetId) clearDraft(key);
@@ -178,6 +232,7 @@ export function PresetFormPage({ presetId, initialGroupId, navigate }: {
         ...form, name: form.name.trim(), packages: form.packages.map(p => p.source.trim()).filter(Boolean).map(source => ({ source })),
         skillPaths: form.skillPaths.map(s => s.trim()).filter(Boolean),
         extensionPaths: form.extensionPaths.map(s => s.trim()).filter(Boolean),
+        globalInstructionsUrl: (form.globalInstructionsUrl ?? '').trim(),
       });
       finish(saved.id);
     } catch (err) { setError(String(err)); setSaving(false); }
@@ -188,19 +243,23 @@ export function PresetFormPage({ presetId, initialGroupId, navigate }: {
       <Breadcrumb items={[{ label: initialGroupId ? 'Group' : 'Configurations', path: back }, { label: title }]} navigate={navigate} />
       <PageHeader title={title} description={presetId ? 'Changes apply to future runs in every linked group.' : 'Add GitHub links. Choose the model when you create a group.'} />
       <VStack gap={5} className="panel" padding={5}>
-        <TextInput label="Name" placeholder="Configuration name" value={form.name} onChange={name => change({ name })} />
+        <TextInput label="Name" placeholder="Configuration name" value={form.name} onChange={changeName} />
+        <TextInput label="Global instructions" placeholder="https://github.com/owner/repo/blob/main/AGENTS.md"
+          value={form.globalInstructionsUrl ?? ''}
+          onChange={globalInstructionsUrl => change({ globalInstructionsUrl })}
+          description="One instruction file (AGENTS.md, copilot-instructions.md, …) loaded into every run as system instructions. The resolved commit is frozen with the run, like skills." />
         <Sources label="Extension" paths={form.packages.map(p => p.source)} placeholder="https://github.com/owner/pi-package"
-          change={paths => change({ packages: paths.map(source => ({ source })) })} />
+          change={paths => changeSources({ packages: paths.map(source => ({ source })) })} />
         <Sources label="Skill" paths={form.skillPaths} placeholder="https://github.com/owner/repo/blob/main/skills/name/SKILL.md"
-          change={skillPaths => change({ skillPaths })} />
+          change={skillPaths => changeSources({ skillPaths })} />
         <Text type="supporting">Use trusted sources only. Extensions run locally. Each run saves the resolved Git commit and files.</Text>
         <details>
           <summary>Advanced settings</summary>
           <VStack gap={3} paddingBlockStart={3}>
             <Switch label="Disable auto-discovered extensions" value={form.noExtensions} onChange={noExtensions => change({ noExtensions })} />
             <Switch label="Disable built-in tools" value={form.noBuiltinTools} onChange={noBuiltinTools => change({ noBuiltinTools })} />
-            <Switch label="Load global context files" value={form.includeContextFiles} onChange={includeContextFiles => change({ includeContextFiles })} />
-            <Sources label="Local extension" placeholder="Relative path" paths={form.extensionPaths} change={extensionPaths => change({ extensionPaths })} />
+            <Switch label="Also load host context files (AGENTS.md discovery)" value={form.includeContextFiles} onChange={includeContextFiles => change({ includeContextFiles })} />
+            <Sources label="Local extension" placeholder="Relative path" paths={form.extensionPaths} change={extensionPaths => changeSources({ extensionPaths })} />
             <Text type="supporting">The Skill field also accepts a local folder under BENCH_SKILLS_DIR.</Text>
           </VStack>
         </details>

@@ -148,7 +148,7 @@ export default function App() {
     case 'results': page = <ResultsList tab={params.has('archived') ? 'archive' : 'groups'} navigate={navigate} />; break;
     case 'results-tasks': page = <ResultsList tab="tasks" navigate={navigate} />; break;
     case 'jobresult': page = <JobResultsPage jobId={route.id} navigate={navigate} />; break;
-    case 'configgroup': page = <GroupResultsPage groupKey={route.id} setKey={params.get('set')} presetId={params.get('config')} navigate={navigate} />; break;
+    case 'configgroup': page = <GroupResultsPage groupKey={route.id} setKey={params.get('set')} presetId={params.get('config')} difficulty={params.get('difficulty')} navigate={navigate} />; break;
     case 'run': page = <RunSetupPage params={params} navigate={navigate} />; break;
     case 'tasksets': page = <TaskSetsPage navigate={navigate} />; break;
     case 'taskset-new': page = <TaskSetCreatePage navigate={navigate} />; break;

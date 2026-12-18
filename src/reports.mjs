@@ -35,6 +35,15 @@ const EXECUTION_STATUSES = [
 
 // Primary exclusion reason for one execution, counted once.
 export function exclusionReason(execution, snapshotItem) {
+  // Configured skills that were never loaded during the run exclude the
+  // execution whatever its status; older executions have no such record.
+  const qs = execution.qualityStats;
+  if (qs && Array.isArray(qs.skillRootsExpected) && qs.skillRootsExpected.length
+    && Array.isArray(qs.skillRootsLoaded)
+    && qs.skillRootsExpected.some((r) => !qs.skillRootsLoaded.includes(r))) {
+    return 'skill_not_used';
+  }
+  if (qs?.verification?.status === 'failed') return 'incorrect';
   if (execution.status !== 'succeeded') return execution.status;
   if (execution.inputProof !== true || !snapshotItem || execution.inputSha256 !== snapshotItem.sha256) {
     return 'incomplete';

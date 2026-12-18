@@ -23,6 +23,7 @@ import { ArchivedResults, RerunSameTestButton, SkillVersionsPanel } from './Resu
 type Navigate = (path: string) => void;
 type Row = {
   id: string; name: string; version: number; versionId: string; score?: number;
+  place?: number; provisional?: boolean; preset?: string;
   selection: 'only' | 'best' | 'tie' | 'coverage';
   duration: { median: number | null; min: number | null; max: number | null; distinctIterationCount: number };
   usage: { meanPerExecution: number } | null;
@@ -34,6 +35,11 @@ type Row = {
   revisions: { source: string; commit: string; committedAt?: string; path?: string; recency?: string }[];
   skills: { folder: string; version: number; sha256: string }[];
   packages: { slug: string; version: string; commit: string }[];
+  newest?: {
+    version: number; versionId: string;
+    duration: { median: number | null };
+    sharedExecutions: number; deltaPct: number | null;
+  } | null;
 };
 type Report = {
   rows: Row[]; winnerId: string | null; iterations: number; matched: number; comparable: boolean;
@@ -50,6 +56,7 @@ type Group = {
   name: string; id: string; groupId: string | null; modelId: string; createdAt: string;
   memberCount: number; setCount: number; runCount: number; overall: Report; runs: Run[];
   taskSets: { name: string; key: string; id: string; report: Report }[];
+  difficulties?: { difficulty: string; taskCount: number; report: Report }[];
 };
 
 function follow(navigate: Navigate, path: string) {
@@ -68,10 +75,11 @@ function shortDate(iso: string) {
   return new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
-function groupPath(id: string, set?: string | null, config?: string) {
+function groupPath(id: string, set?: string | null, config?: string, difficulty?: string) {
   const params = new URLSearchParams();
   if (set) params.set('set', set);
   if (config) params.set('config', config);
+  if (difficulty) params.set('difficulty', difficulty);
   return '/results/config-group/' + id + (params.size ? '?' + params : '');
 }
 
@@ -167,7 +175,7 @@ function Revision({ row }: { row: Row }) {
   );
 }
 
-function Ranking({ report, link, navigate, preview = false }: {
+export function Ranking({ report, link, navigate, preview = false }: {
   report: Report; link?: (row: Row) => string; navigate: Navigate; preview?: boolean;
 }) {
   const { rows, winnerId, comparable } = report;
@@ -196,13 +204,24 @@ function Ranking({ report, link, navigate, preview = false }: {
           const title = row.name;
           const version = link ? <small className="version" title={row.revisions.map(r => r.commit).join(', ')}>v{row.version}{!preview && row.revisions.length === 1 && ' · ' + row.revisions[0].commit.slice(0, 7)}</small> : null;
           return (
-            <tr key={row.id} className={path ? 'linked' : undefined}>
+            <tr key={row.id} className={[path ? 'linked' : '', row.provisional ? 'provisional-row' : ''].filter(Boolean).join(' ') || undefined}>
               <th scope="row">
                 <HStack gap={3} vAlign="center">
                   {win ? <Trophy size={18} className="trophy" role="img" aria-label="Winner" />
-                    : <small className="position">{comparable ? position : '–'}</small>}
-                  {path ? <a href={path} onClick={follow(navigate, path)}>{title} {version}</a>
-                    : <Revision row={row} />}
+                    : <small className="position">{row.place ?? (comparable ? position : '–')}</small>}
+                  <VStack gap={0}>
+                    {path ? <a href={path} onClick={follow(navigate, path)}>{title} {version}</a>
+                      : <Revision row={row} />}
+                    {row.provisional && <Text type="supporting">Provisional — from the running job</Text>}
+                    {row.newest && (
+                      <Text type="supporting">
+                        Newest v{row.newest.version}: {fmtDuration(row.newest.duration.median)}
+                        {row.newest.deltaPct != null
+                          ? ` · ${row.newest.deltaPct > 0 ? '+' : ''}${row.newest.deltaPct}% ${row.newest.deltaPct >= 0 ? 'slower' : 'faster'} than v${row.version} on shared tests`
+                          : ' · no shared tests yet'}
+                      </Text>
+                    )}
+                  </VStack>
                 </HStack>
               </th>
               {columns.map(column => {
@@ -442,32 +461,81 @@ function ScopeRows({ group, navigate }: { group: Group; navigate: Navigate }) {
   );
 }
 
+function DifficultyRows({ group, navigate }: { group: Group; navigate: Navigate }) {
+  const difficulties = group.difficulties ?? [];
+  if (!difficulties.length) return null;
+  return (
+    <VStack gap={3}>
+      <Heading level={2}>By task difficulty</Heading>
+      <VStack className="panel">
+        {difficulties.map(d => {
+          const winner = leader(d.report);
+          const path = groupPath(group.id, null, undefined, d.difficulty);
+          return (
+            <a key={d.difficulty} className="scope-row" href={path} onClick={follow(navigate, path)}>
+              <VStack gap={1}>
+                <b>{d.difficulty}</b>
+                <Text type="supporting">{count(d.taskCount, 'task')}</Text>
+              </VStack>
+              <VStack gap={1}>
+                <HStack gap={2} vAlign="center">
+                  {winner ? <><Trophy size={16} className="trophy" />{winner.name} · v{winner.version}</> : verdict(d.report)}
+                </HStack>
+                <Text type="supporting">{winner ? margin(d.report) : count(d.report.iterations, 'iteration')}</Text>
+              </VStack>
+              <ChevronRight size={18} />
+            </a>
+          );
+        })}
+      </VStack>
+    </VStack>
+  );
+}
+
 type EqualizeEntry = {
   versionId: string; version: number; setKey: string; setId: string | null; setName: string | null;
   missingCount: number; missing: { ordinal: number; iteration: number }[];
+  recommended?: boolean; reason?: string;
+};
+
+type MinimumVersion = {
+  versionId: string | null; version: number; isNewest: boolean; isRepresentative: boolean; unmeasured?: boolean;
+  coveragePct: number; coveredTasks: number; missingCount: number; missing: { ordinal: number; iteration: number }[];
+  pendingCount: number; pendingJobIds: string[];
+};
+
+function PendingJobs({ ids, navigate }: { ids: string[]; navigate: Navigate }) {
+  return <>{ids.map((id, index) => (
+    <span key={id}>{index ? ', ' : ''}<a href={'/jobs/' + id} onClick={follow(navigate, '/jobs/' + id)}>#{id.slice(0, 8)}</a></span>
+  ))}</>;
+}
+type MinimumBasis = {
+  primarySet: { setKey: string; setId: string | null; setName: string | null; taskCount: number } | null;
+  versions: MinimumVersion[];
+  newestVersion: number | null;
 };
 
 function EqualizePanel({ group, config, navigate }: { group: Group; config: Row; navigate: Navigate }) {
-  const { data, error } = usePolling(() => apiGet<{ entries: EqualizeEntry[] }>(
-    `/api/results/equalize?groupId=${encodeURIComponent(group.id)}&presetId=${encodeURIComponent(config.id)}`), 0);
-  const [target, setTarget] = useState<EqualizeEntry | null>(null);
+  const { data, error } = usePolling(() => apiGet<MinimumBasis>(
+    `/api/results/equalize-minimum?groupId=${encodeURIComponent(group.id)}&presetId=${encodeURIComponent(config.id)}`), 0);
+  const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   // Hidden until the backend serves the plan (e.g. before a restart).
   if (error && !data) return null;
-  if (!data || config.versions.rows.length < 2) return null;
-  const entries = data.entries ?? [];
+  if (!data?.primarySet) return null;
+  if (config.versions.rows.length < 2 && !data.versions.some(v => v.unmeasured)) return null;
+  const set = data.primarySet;
+  const needing = data.versions.filter(v => v.missingCount - (v.pendingCount ?? 0) > 0);
 
   const create = async () => {
-    if (!target || busy) return;
+    if (busy || !needing.length) return;
     setBusy(true);
     setActionError(null);
     try {
-      const job = await apiSend<any>('/api/results/equalize', 'POST', {
-        groupId: group.id, presetId: config.id, versionId: target.versionId, setKey: target.setKey,
-      });
-      setTarget(null);
-      navigate('/jobs/' + job.id);
+      await apiSend('/api/results/equalize-minimum', 'POST', { groupId: group.id, presetId: config.id });
+      setConfirming(false);
+      navigate('/jobs');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -478,32 +546,42 @@ function EqualizePanel({ group, config, navigate }: { group: Group; config: Row;
   return (
     <VStack gap={3}>
       <Heading level={2}>Equalize versions</Heading>
-      <Text type="supporting">Run only the tests a version is missing, with its exact frozen configuration. No new task set is created; the run joins the same task set results.</Text>
+      <Text type="supporting">
+        Smallest fix first: in {set.setName}, every version needs two iterations on the same {count(set.taskCount, 'core task')}{' to share measurements. Coverage shows how far each version is; one action fills only the gaps.'}
+      </Text>
       <ErrorBanner error={actionError} onRetry={() => setActionError(null)} />
-      {entries.length ? (
-        <VStack className="panel">
-          {entries.map(entry => (
-            <HStack key={entry.versionId + entry.setKey} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
-              <VStack className="row-title">
-                <Text weight="semibold">Version {entry.version} · {entry.setName}</Text>
-                <Text type="supporting">
-                  {count(entry.missingCount, 'missing test')} · {count(new Set(entry.missing.map(s => s.ordinal)).size, 'task')}
-                </Text>
-              </VStack>
-              <Button label="Run missing tests" size="sm" onClick={() => setTarget(entry)} />
-            </HStack>
-          ))}
-        </VStack>
-      ) : (
-        <Text type="supporting">All versions have an equal basis in every task set.</Text>
-      )}
-      {target && (
+      <VStack className="panel">
+        {data.versions.map(v => (
+          <HStack key={v.versionId ?? 'unmeasured'} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
+            <VStack className="row-title">
+              <Text weight="semibold">
+                {v.unmeasured ? 'New configuration' : `Version ${v.version}${v.isNewest ? ' · newest' : ''}${v.isRepresentative && !v.isNewest ? ' · in use' : ''}`}
+              </Text>
+              <Text type="supporting">
+                {v.coveragePct}% coverage in {set.setName}
+                {v.missingCount === 0
+                  ? ' · minimum basis complete'
+                  : v.pendingCount >= v.missingCount
+                    ? <> · queued in <PendingJobs ids={v.pendingJobIds} navigate={navigate} /></>
+                    : ` · needs ${count(v.missingCount - v.pendingCount, 'execution')}${v.pendingCount ? ` · ${count(v.pendingCount, 'execution')} already queued` : ''}`}
+              </Text>
+            </VStack>
+          </HStack>
+        ))}
+        {needing.length > 0 && (
+          <HStack className="group-foot" hAlign="end">
+            <Button label="Fix basis" variant="primary" isDisabled={busy} onClick={() => setConfirming(true)} />
+          </HStack>
+        )}
+      </VStack>
+      {confirming && (
         <ConfirmDialog
           isOpen
-          title={`Run ${count(target.missingCount, 'missing test')} for version ${target.version}?`}
-          body={`Creates a custom run in ${target.setName} with only the tests version ${target.version} of ${config.name} is missing, using its exact frozen configuration and skill versions.`}
-          confirmLabel="Create run"
-          onCancel={() => setTarget(null)}
+          title="Fix the comparison basis?"
+          body={`Creates ${count(needing.length, 'custom run')} in ${set.setName} (${needing.map(v => v.unmeasured ? `new configuration: ${count(v.missingCount - v.pendingCount, 'execution')}` : `v${v.version}: ${count(v.missingCount - v.pendingCount, 'execution')}`).join(', ')}) — the smallest set that gives every version two iterations on the same ${count(set.taskCount, 'core task')}. Each run uses its exact frozen version.`}
+          confirmLabel="Fix basis"
+          isBusy={busy}
+          onCancel={() => setConfirming(false)}
           onConfirm={() => void create()}
         />
       )}
@@ -513,33 +591,38 @@ function EqualizePanel({ group, config, navigate }: { group: Group; config: Row;
 
 type GroupEqualizeEntry = EqualizeEntry & { presetId: string; presetName: string };
 
+type GroupMinimumPreset = {
+  presetId: string; presetName: string; versionId: string | null; version: number; isRepresentative: boolean; unmeasured?: boolean;
+  upstreamNewer?: boolean; newerSources?: string[];
+  coveragePct: number; coveredTasks: number; missingCount: number; missing: { ordinal: number; iteration: number }[];
+  pendingCount: number; pendingJobIds: string[];
+};
+type GroupMinimumBasis = {
+  primarySet: { setKey: string; setId: string | null; setName: string | null; taskCount: number } | null;
+  presets: GroupMinimumPreset[];
+};
+
 function GroupEqualizePanel({ group, navigate }: { group: Group; navigate: Navigate }) {
-  const { data, error } = usePolling(() => apiGet<{ entries: GroupEqualizeEntry[] }>(
-    `/api/results/equalize-group?groupId=${encodeURIComponent(group.id)}`), 0);
-  const [target, setTarget] = useState<{ setKey: string; setName: string | null; entries: GroupEqualizeEntry[] } | null>(null);
+  const { data, error } = usePolling(() => apiGet<GroupMinimumBasis>(
+    `/api/results/equalize-group-minimum?groupId=${encodeURIComponent(group.id)}`), 0);
+  const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   if (error && !data) return null;
-  if (!data) return null;
-  const entries = data.entries ?? [];
-  if (!entries.length) return null;
-  const bySet = new Map<string, GroupEqualizeEntry[]>();
-  for (const entry of entries) {
-    const list = bySet.get(entry.setKey) ?? [];
-    list.push(entry);
-    bySet.set(entry.setKey, list);
-  }
+  if (!data?.primarySet) return null;
+  const set = data.primarySet;
+  const needing = data.presets.filter(p => p.missingCount > 0);
+  if (!needing.length) return null;
+  const uncovered = data.presets.filter(p => p.missingCount - (p.pendingCount ?? 0) > 0);
 
   const create = async () => {
-    if (!target || busy) return;
+    if (busy) return;
     setBusy(true);
     setActionError(null);
     try {
-      const job = await apiSend<any>('/api/results/equalize-group-all', 'POST', {
-        groupId: group.id, setKey: target.setKey,
-      });
-      setTarget(null);
-      navigate('/jobs/' + job.id);
+      await apiSend('/api/results/equalize-group-minimum', 'POST', { groupId: group.id });
+      setConfirming(false);
+      navigate('/jobs');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -550,32 +633,47 @@ function GroupEqualizePanel({ group, navigate }: { group: Group; navigate: Navig
   return (
     <VStack gap={3}>
       <Heading level={2}>Equalize configurations</Heading>
-      <Text type="supporting">Checks every configuration's newest version against the shared basis. One run per task set fills all gaps at once — 1 iteration per missing test, each configuration on its exact frozen version. No new task set is created.</Text>
+      <Text type="supporting">
+        Each configuration enters with its newest version; a configuration without measurements yet, or whose
+        source has a newer version, runs its current setup. In {set.setName} every newest version needs two
+        iterations on the same {count(set.taskCount, 'core task')} to share measurements with the rest. One action
+        fills only those gaps, on each version's exact frozen configuration.
+      </Text>
       <ErrorBanner error={actionError} onRetry={() => setActionError(null)} />
       <VStack className="panel">
-        {[...bySet.values()].map(setEntries => {
-          const first = setEntries[0];
-          return (
-            <HStack key={first.setKey} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
-              <VStack className="row-title">
-                <Text weight="semibold">{first.setName}</Text>
-                <Text type="supporting">
-                  {setEntries.map(e => `${e.presetName} v${e.version}: ${count(new Set(e.missing.map(s => s.ordinal)).size, 'missing test')}`).join(' · ')} · 1 iteration each
-                </Text>
-              </VStack>
-              <Button label="Run missing tests" size="sm"
-                onClick={() => setTarget({ setKey: first.setKey, setName: first.setName, entries: setEntries })} />
-            </HStack>
-          );
-        })}
+        {data.presets.filter(p => p.missingCount > 0).map(p => (
+          <HStack key={p.presetId} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
+            <VStack className="row-title">
+              <Text weight="semibold">{p.unmeasured ? `${p.presetName} · new` : p.upstreamNewer ? `${p.presetName} · new version upstream` : `${p.presetName} v${p.version}`}{p.isRepresentative ? ' · in use' : ''}</Text>
+              <Text type="supporting">
+                {p.upstreamNewer
+                  ? (p.pendingCount >= p.missingCount && p.missingCount > 0
+                      ? <>new version at source · queued in <PendingJobs ids={p.pendingJobIds} navigate={navigate} /></>
+                      : <>new version at source · needs {count(p.missingCount - p.pendingCount, 'execution')}{p.pendingCount ? ` · ${count(p.pendingCount, 'execution')} already queued` : ''}</>)
+                  : <>{p.coveragePct}% coverage in {set.setName}
+                {p.missingCount === 0
+                  ? ' · minimum basis complete'
+                  : p.pendingCount >= p.missingCount
+                    ? <> · queued in <PendingJobs ids={p.pendingJobIds} navigate={navigate} /></>
+                    : ` · needs ${count(p.missingCount - p.pendingCount, 'execution')}${p.pendingCount ? ` · ${count(p.pendingCount, 'execution')} already queued` : ''}`}</>}
+              </Text>
+            </VStack>
+          </HStack>
+        ))}
+        {uncovered.length > 0 && (
+          <HStack className="group-foot" hAlign="end">
+            <Button label="Fix basis" variant="primary" isDisabled={busy} onClick={() => setConfirming(true)} />
+          </HStack>
+        )}
       </VStack>
-      {target && (
+      {confirming && (
         <ConfirmDialog
           isOpen
-          title={`Run missing tests in ${target.setName}?`}
-          body={`Creates one custom run with the newest version of ${count(target.entries.length, 'configuration')} (${target.entries.map(e => e.presetName + ' v' + e.version).join(', ')}) and only their missing tests — 1 iteration per missing test — each on its exact frozen configuration. No new task set is created.`}
-          confirmLabel="Create run"
-          onCancel={() => setTarget(null)}
+          title="Fix the comparison basis?"
+          body={`Creates ${count(uncovered.length, 'custom run')} in ${set.setName} (${uncovered.map(p => (p.unmeasured || p.upstreamNewer) ? `${p.presetName} (new): ${count(p.missingCount - p.pendingCount, 'execution')}` : `${p.presetName} v${p.version}: ${count(p.missingCount - p.pendingCount, 'execution')}`).join(', ')}) — the smallest set that gives every newest version two iterations on the same ${count(set.taskCount, 'core task')}. Each run uses its exact frozen version.`}
+          confirmLabel="Fix basis"
+          isBusy={busy}
+          onCancel={() => setConfirming(false)}
           onConfirm={() => void create()}
         />
       )}
@@ -641,8 +739,8 @@ function RunRows({ runs, config, navigate }: { runs: Run[]; config?: Row; naviga
   );
 }
 
-export function GroupResultsPage({ groupKey, setKey, presetId, navigate }: {
-  groupKey: string; setKey: string | null; presetId: string | null; navigate: Navigate;
+export function GroupResultsPage({ groupKey, setKey, presetId, difficulty: difficultyParam, navigate }: {
+  groupKey: string; setKey: string | null; presetId: string | null; difficulty?: string | null; navigate: Navigate;
 }) {
   const { data, loading, error, reload } = usePolling(() =>
     apiGet<{ items: Group[] }>('/api/results/dashboard?groupId=' + encodeURIComponent(groupKey)), 0);
@@ -650,9 +748,10 @@ export function GroupResultsPage({ groupKey, setKey, presetId, navigate }: {
   if (loading) return <Loading />;
   if (!group) return <ErrorBanner error={error ?? 'Group not found.'} onRetry={reload} />;
   const set = group.taskSets.find(s => s.key === setKey);
-  const scope = set?.report ?? group.overall;
+  const difficulty = group.difficulties?.find(d => d.difficulty === difficultyParam);
+  const scope = set?.report ?? difficulty?.report ?? group.overall;
   const config = scope.rows.find(row => row.id === presetId);
-  if ((setKey && !set) || (presetId && !config)) {
+  if ((setKey && !set) || (difficultyParam && !difficulty) || (presetId && !config)) {
     return <EmptyNotice title="This result is no longer available" actionLabel="Go to group"
       onAction={() => navigate(groupPath(group.id))} />;
   }
@@ -661,23 +760,32 @@ export function GroupResultsPage({ groupKey, setKey, presetId, navigate }: {
     && (!config || config.versions.rows.some(row => run.versions.includes(row.id))));
   const items = [
     { label: 'Results', path: '/results' },
-    { label: group.name, path: set || config ? groupPath(group.id) : undefined },
+    { label: group.name, path: set || difficulty || config ? groupPath(group.id) : undefined },
     ...(set ? [{ label: set.name, path: config ? groupPath(group.id, set.key) : undefined }] : []),
+    ...(difficulty && !set ? [{ label: difficulty.difficulty, path: config ? groupPath(group.id, null, undefined, difficulty.difficulty) : undefined }] : []),
     ...(config ? [{ label: config.name }] : []),
   ];
   const params = new URLSearchParams({ groupId: group.id });
   if (set) params.set('taskSetId', set.id);
   if (config) params.set('presetId', config.id);
+  const primarySetId = set?.id
+    ?? [...group.taskSets].sort((a, b) =>
+      group.runs.filter(r => r.setKey === b.key).length - group.runs.filter(r => r.setKey === a.key).length)[0]?.id;
   const selected = leader(report);
 
   return (
-    <VStack gap={5} key={groupPath(group.id, setKey, presetId ?? undefined)}>
+    <VStack gap={5} key={groupPath(group.id, setKey, presetId ?? undefined, difficultyParam ?? undefined)}>
       <Breadcrumb items={items} navigate={navigate} />
       <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
-        <PageHeader title={config?.name ?? set?.name ?? group.name}
+        <PageHeader title={config?.name ?? set?.name ?? difficulty?.difficulty ?? group.name}
           description={config ? count(report.rows.length, 'version') + ' · ' + count(runs.length, 'run')
-            : set ? count(runs.length, 'run') + ' · ' + group.modelId : summary(group)} />
+            : set ? count(runs.length, 'run') + ' · ' + group.modelId
+            : difficulty ? count(difficulty.taskCount, 'task') + ' · ' + group.modelId : summary(group)} />
         {group.groupId && <Button label="Set up run" icon={<Play size={16} />} onClick={() => navigate('/run?' + params)} />}
+        {group.groupId && (
+          <Button label="Re-run with different model" variant="secondary"
+            onClick={() => navigate('/run?groupId=' + group.id + (primarySetId ? '&taskSetId=' + primarySetId : '') + '&iterations=2')} />
+        )}
       </HStack>
       <ErrorBanner error={error} onRetry={reload} />
       {!report.rows.length ? (
@@ -687,7 +795,7 @@ export function GroupResultsPage({ groupKey, setKey, presetId, navigate }: {
         <>
           <VStack gap={3}>
             <HStack gap={2} wrap="wrap" hAlign="between" vAlign="center">
-              <Heading level={2}>{config ? 'Version comparison' : set ? 'Configurations' : 'All task sets'}</Heading>
+              <Heading level={2}>{config ? 'Version comparison' : set || difficulty ? 'Configurations' : 'All task sets'}</Heading>
               <MethodButton />
             </HStack>
             <VStack className="panel">
@@ -697,7 +805,7 @@ export function GroupResultsPage({ groupKey, setKey, presetId, navigate }: {
                   <Text type="body">{margin(report, Boolean(config))}</Text></>
                   : <Text weight="semibold">{report.rows.length === 1 ? 'One ' + (config ? 'version' : 'configuration') + ' recorded' : verdict(report)}</Text>}
               </HStack>
-              <Ranking report={report} link={config ? undefined : row => groupPath(group.id, setKey, row.id)} navigate={navigate} />
+              <Ranking report={report} link={config ? undefined : row => groupPath(group.id, setKey, row.id, difficultyParam ?? undefined)} navigate={navigate} />
               <HStack className="group-foot"><Basis report={report} /></HStack>
             </VStack>
             {config && !set && !report.matched && (
@@ -712,10 +820,11 @@ export function GroupResultsPage({ groupKey, setKey, presetId, navigate }: {
               Version numbers follow first use of a full configuration. Git dates and package releases refer to the tested sources.
             </Text>}
           </VStack>
-          {config && !set && <EqualizePanel group={group} config={config} navigate={navigate} />}
-          {!config && !set && <GroupEqualizePanel group={group} navigate={navigate} />}
-          {!config && !set && <ScopeRows group={group} navigate={navigate} />}
-          {config && !set && group.taskSets.length > 1 && <VersionSets group={group} config={config} navigate={navigate} />}
+          {config && !set && !difficulty && <EqualizePanel group={group} config={config} navigate={navigate} />}
+          {!config && !set && !difficulty && <GroupEqualizePanel group={group} navigate={navigate} />}
+          {!config && !set && !difficulty && <DifficultyRows group={group} navigate={navigate} />}
+          {!config && !set && !difficulty && <ScopeRows group={group} navigate={navigate} />}
+          {config && !set && !difficulty && group.taskSets.length > 1 && <VersionSets group={group} config={config} navigate={navigate} />}
           <Evidence report={report} versions={Boolean(config)} navigate={navigate} />
           {config && (
             <Disclosure label="Compare saved skills and extensions in this group">

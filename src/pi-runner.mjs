@@ -1,13 +1,14 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 
 export const BASELINE = {
   kind: 'empty-workspace-v1',
   digest: createHash('sha256').update('empty-workspace-v1').digest('hex'),
 };
 
-export function buildPiArgs(config, stagedExtensionPaths = [], stagedSkillPaths = []) {
+export function buildPiArgs(config, stagedExtensionPaths = [], stagedSkillPaths = [], globalInstructionsPath = null) {
   const args = [
     '--mode', 'rpc', '--no-session',
     '--provider', config.provider,
@@ -17,6 +18,7 @@ export function buildPiArgs(config, stagedExtensionPaths = [], stagedSkillPaths 
   if (config.noBuiltinTools) args.push('--no-builtin-tools');
   for (const extPath of stagedExtensionPaths) args.push('--extension', extPath);
   for (const skillPath of stagedSkillPaths) args.push('--skill', skillPath);
+  if (globalInstructionsPath) args.push('--append-system-prompt', globalInstructionsPath);
   // Host discovery must never leak mutable host state into a run, unless
   // the configuration explicitly opts into context files (global and
   // parent-directory context then loads, by request).
@@ -25,6 +27,19 @@ export function buildPiArgs(config, stagedExtensionPaths = [], stagedSkillPaths 
   if (!config.includeContextFiles) args.push('--no-context-files');
   args.push('--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp');
   return args;
+}
+
+// Which staged skill roots a tool call actually loads: reading the
+// SKILL.md file (absolute staged path or workspace-relative) counts, a
+// bare directory listing does not. Returns root names (folder names).
+export function skillRootUsed(record, skillPaths = []) {
+  if (!record || record.type !== 'tool_execution_start') return [];
+  const argsText = JSON.stringify(record.args ?? {});
+  const toolName = String(record.toolName ?? '');
+  if (!argsText.includes('SKILL.md') && !toolName.includes('skill')) return [];
+  return skillPaths
+    .filter((p) => argsText.includes(p) || argsText.includes(`.bench/skills/${path.basename(p)}/`))
+    .map((p) => path.basename(p));
 }
 
 function killGroup(proc, signal) {
@@ -182,7 +197,7 @@ export class PiRunner {
     }
   }
 
-  async run({ configArgs, cwd, taskText, timeoutMs = 600000, stallTimeoutMs = 0, onActivity = undefined, signal = undefined }) {
+  async run({ configArgs, cwd, taskText, timeoutMs = 600000, stallTimeoutMs = 0, onActivity = undefined, signal = undefined, skillPaths = [] }) {
     const rpc = new RpcProcess(this.bin, this.prefixArgs, configArgs, cwd);
     let userText = null;
     let assistantText = '';
@@ -206,6 +221,7 @@ export class PiRunner {
       toolErrors: 0, testRuns: 0, testErrors: 0, writes: 0, edits: 0, reworkEdits: 0,
       turns: 0, seenToolError: false,
     };
+    const skillRootsLoaded = new Set();
     const isTestCommand = (command) => typeof command === 'string'
       && (/\btests?\b/i.test(command) || /\bpytest\b/i.test(command) || /\bjest\b/i.test(command)
         || /\bvitest\b/i.test(command) || /\bmocha\b/i.test(command) || /\bgo test\b/i.test(command)
@@ -225,6 +241,7 @@ export class PiRunner {
       activity.records += 1;
       if (record.type === 'turn_start') activity.turns += 1;
       if (record.type === 'tool_execution_start' && record.toolCallId) {
+        for (const root of skillRootUsed(record, skillPaths)) skillRootsLoaded.add(root);
         const toolName = record.toolName ?? '';
         const isTest = toolName === 'bash' && isTestCommand(record.args?.command);
         if (isTest) activity.testRuns += 1;
@@ -370,6 +387,7 @@ export class PiRunner {
       stderrTail: rpc.stderrTail,
       exitCode: exit?.code ?? null,
       activityStats,
+      skillRootsLoaded: [...skillRootsLoaded],
     };
   }
 }

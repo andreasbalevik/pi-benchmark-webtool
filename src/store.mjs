@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 export const nowIso = () => new Date().toISOString();
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS task_set_items (
 CREATE TABLE IF NOT EXISTS presets (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, model_id TEXT NOT NULL,
   no_extensions INTEGER NOT NULL DEFAULT 0, no_builtin_tools INTEGER NOT NULL DEFAULT 0,
-  extension_paths TEXT NOT NULL DEFAULT '[]', packages TEXT NOT NULL DEFAULT '[]', skill_paths TEXT NOT NULL DEFAULT '[]', include_context_files INTEGER NOT NULL DEFAULT 0, group_id TEXT, last_used_digests TEXT NOT NULL DEFAULT '[]',
+  extension_paths TEXT NOT NULL DEFAULT '[]', packages TEXT NOT NULL DEFAULT '[]', skill_paths TEXT NOT NULL DEFAULT '[]', include_context_files INTEGER NOT NULL DEFAULT 0, global_instructions_url TEXT, group_id TEXT, last_used_digests TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS configuration_groups (
@@ -80,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_events_entity ON events(entity_type, entity_id);
 export class Store {
   constructor(dbPath) {
     if (dbPath !== ':memory:') mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.jobLogPath = dbPath === ':memory:' ? null : path.join(path.dirname(dbPath), 'job-log.jsonl');
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
     this.db.exec(SCHEMA);
@@ -92,6 +93,9 @@ export class Store {
     }
     if (!presetColumns.includes('include_context_files')) {
       this.db.exec("ALTER TABLE presets ADD COLUMN include_context_files INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!presetColumns.includes('global_instructions_url')) {
+      this.db.exec('ALTER TABLE presets ADD COLUMN global_instructions_url TEXT');
     }
     if (!presetColumns.includes('group_id')) {
       this.db.exec('ALTER TABLE presets ADD COLUMN group_id TEXT');
@@ -173,9 +177,26 @@ export class Store {
     }
   }
 
+  // One JSON line per job/execution lifecycle event in job-log.jsonl
+  // next to the database, so job state survives restarts in a file a
+  // human (or another agent) can read without opening SQLite. Best
+  // effort: a log failure must never fail a job. Rotates once at 5 MB.
+  appendJobLog(entry) {
+    if (!this.jobLogPath) return;
+    try {
+      try {
+        if (statSync(this.jobLogPath).size > 5 * 1024 * 1024) renameSync(this.jobLogPath, this.jobLogPath + '.1');
+      } catch { /* first write or rotation race */ }
+      appendFileSync(this.jobLogPath, JSON.stringify({ ts: nowIso(), ...entry }) + '\n', 'utf8');
+    } catch { /* log unavailable: jobs continue without it */ }
+  }
+
   addEvent(entityType, entityId, type, payload = {}) {
     this.db.prepare('INSERT INTO events (entity_type, entity_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(entityType, entityId, type, JSON.stringify(payload), nowIso());
+    if (entityType === 'job' || entityType === 'execution') {
+      this.appendJobLog({ event: type, entityType, entityId, ...payload });
+    }
   }
 
   // ---- task sets ----
@@ -240,7 +261,7 @@ export class Store {
   // Library edits update only the inputs for future jobs.
   registerPreset(preset) {
     if ([REFERENCE_PRESET_NAME, LEGACY_REFERENCE_PRESET_NAME].includes(preset.name)
-      && preset.noExtensions && !preset.noBuiltinTools && !preset.includeContextFiles
+      && preset.noExtensions && !preset.noBuiltinTools && !preset.includeContextFiles && !preset.globalInstructionsUrl
       && !preset.packages.length && !preset.extensionPaths.length && !preset.skillPaths.length) return;
     this.saveDefinition(preset.id, preset);
     this.db.prepare('INSERT INTO configuration_links (preset_id, library_id) VALUES (?, ?)').run(preset.id, preset.id);
@@ -251,8 +272,8 @@ export class Store {
       .all().map(r => ({ id: r.id, ...JSON.parse(r.definition) }));
   }
 
-  saveDefinition(id, { name, skillPaths, packages, extensionPaths, noExtensions, noBuiltinTools, includeContextFiles }) {
-    const data = { name, skillPaths, packages, extensionPaths, noExtensions, noBuiltinTools, includeContextFiles };
+  saveDefinition(id, { name, skillPaths, packages, extensionPaths, noExtensions, noBuiltinTools, includeContextFiles, globalInstructionsUrl }) {
+    const data = { name, skillPaths, packages, extensionPaths, noExtensions, noBuiltinTools, includeContextFiles, globalInstructionsUrl: globalInstructionsUrl || '' };
     this.db.prepare(`INSERT INTO configuration_library VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET definition = excluded.definition`)
       .run(id, JSON.stringify(data));
     for (const row of this.db.prepare('SELECT preset_id FROM configuration_links WHERE library_id = ?').all(id)) {
@@ -283,6 +304,7 @@ export class Store {
       extensionPaths: JSON.parse(row.extension_paths), packages: JSON.parse(row.packages ?? '[]'),
       skillPaths: JSON.parse(row.skill_paths ?? '[]'),
       includeContextFiles: Boolean(row.include_context_files),
+      globalInstructionsUrl: row.global_instructions_url ?? '',
       groupId: row.group_id ?? null,
       lastUsedDigests: JSON.parse(row.last_used_digests),
       createdAt: row.created_at, updatedAt: row.updated_at,
@@ -330,11 +352,11 @@ export class Store {
     } else {
       ({ provider, modelId } = this.resolveGroupModel(groupId, provider, modelId));
     }
-    this.db.prepare(`INSERT INTO presets (id, name, provider, model_id, no_extensions, no_builtin_tools, extension_paths, packages, skill_paths, include_context_files, group_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    this.db.prepare(`INSERT INTO presets (id, name, provider, model_id, no_extensions, no_builtin_tools, extension_paths, packages, skill_paths, include_context_files, global_instructions_url, group_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, data.name, provider, modelId, data.noExtensions ? 1 : 0, data.noBuiltinTools ? 1 : 0,
         JSON.stringify(data.extensionPaths ?? []), JSON.stringify(data.packages ?? []), JSON.stringify(data.skillPaths ?? []),
-        data.includeContextFiles ? 1 : 0, groupId, ts, ts);
+        data.includeContextFiles ? 1 : 0, data.globalInstructionsUrl || null, groupId, ts, ts);
     const created = this.getPreset(id);
     if (register) this.registerPreset(created);
     return created;
@@ -347,7 +369,7 @@ export class Store {
       const before = this.getPreset(id);
       const updated = this.updatePreset(id, data);
       const link = this.db.prepare('SELECT library_id FROM configuration_links WHERE preset_id = ?').get(id);
-      const fields = ['name', 'skillPaths', 'packages', 'extensionPaths', 'noExtensions', 'noBuiltinTools', 'includeContextFiles'];
+      const fields = ['name', 'skillPaths', 'packages', 'extensionPaths', 'noExtensions', 'noBuiltinTools', 'includeContextFiles', 'globalInstructionsUrl'];
       if (!link || !fields.some(key => JSON.stringify(before[key]) !== JSON.stringify(updated[key]))) return updated;
       const shared = this.db.prepare('SELECT 1 FROM configuration_links WHERE library_id = ? AND preset_id != ?').get(link.library_id, id);
       const libraryId = shared ? newId() : link.library_id;
@@ -367,13 +389,15 @@ export class Store {
       data.modelId ?? current.modelId,
     );
     this.db.prepare(`UPDATE presets SET name = ?, provider = ?, model_id = ?, no_extensions = ?,
-      no_builtin_tools = ?, extension_paths = ?, packages = ?, skill_paths = ?, include_context_files = ?, updated_at = ? WHERE id = ?`)
+      no_builtin_tools = ?, extension_paths = ?, packages = ?, skill_paths = ?, include_context_files = ?, global_instructions_url = ?, updated_at = ? WHERE id = ?`)
       .run(data.name ?? current.name, provider, modelId,
         (data.noExtensions ?? current.noExtensions) ? 1 : 0, (data.noBuiltinTools ?? current.noBuiltinTools) ? 1 : 0,
         JSON.stringify(data.extensionPaths ?? current.extensionPaths),
         JSON.stringify(data.packages ?? current.packages),
         JSON.stringify(data.skillPaths ?? current.skillPaths),
-        (data.includeContextFiles ?? current.includeContextFiles) ? 1 : 0, nowIso(), id);
+        (data.includeContextFiles ?? current.includeContextFiles) ? 1 : 0,
+        data.globalInstructionsUrl !== undefined ? (data.globalInstructionsUrl || null) : (current.globalInstructionsUrl || null),
+        nowIso(), id);
     if (data.groupId !== undefined && data.groupId !== current.groupId) {
       this.db.prepare('UPDATE presets SET group_id = ? WHERE id = ?').run(data.groupId, id);
     }
@@ -584,6 +608,7 @@ export class Store {
     if (extra.finalized !== undefined) { sets.push('finalized = ?'); params.push(extra.finalized ? 1 : 0); }
     params.push(id);
     this.db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    this.appendJobLog({ event: 'job_status', jobId: id, status, ...extra });
   }
 
   statusCounts(jobId) {
@@ -713,9 +738,14 @@ export class Store {
     return row ? this.jobRow(row) : null;
   }
 
-  // Startup recovery: in-flight executions interrupted, jobs finalized,
-  // waiting jobs retained but requiring explicit reconfirmation.
+  // Startup recovery: resume from the state on disk. In-flight
+  // executions are interrupted (their attempt is lost), a running job
+  // goes back to waiting so the scheduler resumes it — its automatic
+  // retry pass reruns the interrupted slot — and waiting jobs resume
+  // without reconfirmation. A job the user was cancelling stays
+  // cancelled. Every step is written to the job log.
   recoverInterrupted() {
+    let resumed = 0;
     this.transaction(() => {
       const running = this.db.prepare("SELECT id, job_id FROM executions WHERE status = 'running'").all();
       for (const e of running) {
@@ -723,16 +753,25 @@ export class Store {
           .run(nowIso(), e.id);
         this.addEvent('execution', e.id, 'execution_terminal', { status: 'interrupted', reason: 'app_restart' });
       }
-      const activeJobs = this.db.prepare("SELECT id FROM jobs WHERE status IN ('running', 'cancelling')").all();
-      for (const { id } of activeJobs) {
-        const terminal = this.slotLatest(id).filter((e) =>
-          ['succeeded', 'failed', 'timed_out', 'aborted', 'cancelled', 'interrupted'].includes(e.status)).length;
-        const status = terminal > 0 ? 'partly_completed' : 'interrupted';
-        this.db.prepare('UPDATE jobs SET status = ?, ended_at = ? WHERE id = ?').run(status, nowIso(), id);
-        this.addEvent('job', id, 'job_terminal', { status, reason: 'app_restart' });
+      const activeJobs = this.db.prepare("SELECT id, status FROM jobs WHERE status IN ('running', 'cancelling')").all();
+      for (const job of activeJobs) {
+        if (job.status === 'cancelling') {
+          this.updateJobStatus(job.id, 'cancelled', { endedAt: nowIso() });
+          this.addEvent('job', job.id, 'job_terminal', { status: 'cancelled', reason: 'app_restart' });
+        } else {
+          this.updateJobStatus(job.id, 'waiting', { needsReconfirm: false, endedAt: null });
+          this.addEvent('job', job.id, 'job_recovered', { reason: 'app_restart_resume' });
+          resumed += 1;
+        }
       }
-      this.db.prepare('UPDATE jobs SET needs_reconfirm = 1 WHERE status = ?').run('waiting');
+      const flagged = this.db.prepare("SELECT id FROM jobs WHERE status = 'waiting' AND needs_reconfirm = 1").all();
+      for (const { id } of flagged) {
+        this.updateJobStatus(id, 'waiting', { needsReconfirm: false });
+        this.addEvent('job', id, 'job_recovered', { reason: 'app_restart_resume' });
+        resumed += 1;
+      }
     });
+    this.appendJobLog({ event: 'recovery_complete', resumed });
   }
 
   // ---- artifacts ----

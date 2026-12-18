@@ -18,9 +18,10 @@ function problemFixture(problemId, frontendId, slug, title) {
     problem_id: problemId, frontend_id: frontendId, problem_slug: slug, title,
     difficulty: 'Easy', topics: ['Array'],
     description: `Solve ${title}.\n`,
-    examples: [{ example_num: 1, example_text: 'Input: x = 1\nOutput: 1', images: [] }],
+    examples: [{ example_num: 1, example_text: 'Input: nums = [2,7,11,15], target = 9\nOutput: [0,1]', images: [] }],
+    code_snippets: { python3: 'class Solution:\n    def solve(self, nums: List[int], target: int) -> List[int]:\n        pass\n' },
     constraints: ['1 <= x <= 10'],
-    hints: [], code_snippets: {}, solution: 'secret',
+    hints: [], solution: 'secret',
   };
 }
 
@@ -362,4 +363,209 @@ test('equalize-group-all fills every configuration gap in one run per task set',
   const manifests = finished.configurations.map(c => c.conditionManifest).sort();
   const job2Manifests = job2Finished.configurations.map(c => c.conditionManifest).sort();
   assert.deepEqual(manifests, job2Manifests);
+});
+
+test('equalize-minimum fills only the minimum basis gaps in the strongest task set', async () => {
+  const setRes = await api('POST', '/api/task-sets', { name: 'EqMinSett', problemIds: ['1', '2'] });
+  assert.equal(setRes.status, 201, JSON.stringify(setRes.json));
+  const groupRes = await api('POST', '/api/configuration-groups', { name: 'EqMinGroup', provider: 'fake', modelId: 'fake/model-a' });
+  assert.equal(groupRes.status, 201, JSON.stringify(groupRes.json));
+  const group = groupRes.json;
+  const presetRes = await api('POST', '/api/presets', { name: 'EqMinPreset', groupId: group.id });
+  assert.equal(presetRes.status, 201, JSON.stringify(presetRes.json));
+  const preset = presetRes.json;
+
+  const job1 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 2 });
+  assert.equal(job1.status, 201, JSON.stringify(job1.json));
+  await waitForJob(job1.json.id);
+
+  const patched = await api('PATCH', `/api/presets/${preset.id}`, { noExtensions: true });
+  assert.equal(patched.status, 200, JSON.stringify(patched.json));
+  const job2 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 1 });
+  assert.equal(job2.status, 201, JSON.stringify(job2.json));
+  const job2Finished = await waitForJob(job2.json.id);
+
+  const plan = await api('GET', `/api/results/equalize-minimum?groupId=${group.id}&presetId=${preset.id}`);
+  assert.equal(plan.status, 200, JSON.stringify(plan.json));
+  assert.equal(plan.json.primarySet.setName, 'EqMinSett');
+  const v2 = plan.json.versions.find(v => v.version === 2);
+  assert.equal(v2.coveragePct, 0);
+  assert.equal(v2.missingCount, 2);
+  assert.deepEqual(v2.missing, [{ ordinal: 1, iteration: 2 }, { ordinal: 2, iteration: 2 }]);
+
+  const created = await api('POST', '/api/results/equalize-minimum', { groupId: group.id, presetId: preset.id });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(created.json.jobs.length, 1);
+  assert.equal(created.json.jobs[0].planned, 2);
+
+  const finished = await waitForJob(created.json.jobs[0].id);
+  assert.equal(finished.job.status, 'completed');
+  assert.deepEqual(finished.executions.map(e => e.iteration).sort(), [2, 2]);
+  assert.equal(finished.configurations[0].conditionManifest, job2Finished.configurations[0].conditionManifest);
+});
+
+test('equalize-group-minimum gives a newly added configuration its basis', async () => {
+  const setRes = await api('POST', '/api/task-sets', { name: 'EqNewSet', problemIds: ['1', '2'] });
+  assert.equal(setRes.status, 201, JSON.stringify(setRes.json));
+  const groupRes = await api('POST', '/api/configuration-groups', { name: 'EqNewGroup', provider: 'fake', modelId: 'fake/model-a' });
+  assert.equal(groupRes.status, 201, JSON.stringify(groupRes.json));
+  const group = groupRes.json;
+  const reference = group.members.find(m => !m.libraryId);
+  const presetBRes = await api('POST', '/api/presets', { name: 'EqNewPreset', groupId: group.id });
+  assert.equal(presetBRes.status, 201, JSON.stringify(presetBRes.json));
+  const presetB = presetBRes.json;
+
+  const job1 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [reference.id], iterations: 2 });
+  assert.equal(job1.status, 201, JSON.stringify(job1.json));
+  await waitForJob(job1.json.id);
+
+  const plan = await api('GET', `/api/results/equalize-group-minimum?groupId=${group.id}`);
+  assert.equal(plan.status, 200, JSON.stringify(plan.json));
+  const fresh = plan.json.presets.find(p => p.presetId === presetB.id);
+  assert.ok(fresh, JSON.stringify(plan.json.presets));
+  assert.equal(fresh.unmeasured, true);
+  assert.equal(fresh.coveragePct, 0);
+  assert.equal(fresh.missingCount, 4);
+
+  const created = await api('POST', '/api/results/equalize-group-minimum', { groupId: group.id });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(created.json.jobs.length, 1);
+  assert.equal(created.json.jobs[0].planned, 4);
+  const finished = await waitForJob(created.json.jobs[0].id);
+  assert.equal(finished.job.status, 'completed');
+  assert.equal(finished.configurations[0].name, 'EqNewPreset');
+
+  const after = await api('GET', `/api/results/equalize-group-minimum?groupId=${group.id}`);
+  const settled = after.json.presets.find(p => p.presetId === presetB.id);
+  assert.equal(settled.coveragePct, 100);
+  assert.equal(settled.unmeasured, undefined);
+});
+
+test('executions fail when the configured skill is never loaded', async () => {
+  const skillDir = path.join(tmp, 'app', 'skills', 'my-skill');
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(path.join(skillDir, 'SKILL.md'), '---\nname: my-skill\ndescription: test skill\n---\n# Do the thing\n');
+  const setRes = await api('POST', '/api/task-sets', { name: 'SkillSet', problemIds: ['1'] });
+  assert.equal(setRes.status, 201, JSON.stringify(setRes.json));
+  const presetRes = await api('POST', '/api/presets', {
+    name: 'WithSkill', provider: 'fake', modelId: 'fake/model-a', skillPaths: ['my-skill'],
+  });
+  assert.equal(presetRes.status, 201, JSON.stringify(presetRes.json));
+
+  const job1 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [presetRes.json.id], iterations: 1 });
+  assert.equal(job1.status, 201, JSON.stringify(job1.json));
+  const done1 = await waitForJob(job1.json.id);
+  assert.equal(done1.job.status, 'partly_completed');
+  assert.equal(done1.job.successful, 0);
+  assert.equal(done1.executions.length, 2);
+  for (const e of done1.executions) assert.match(e.error ?? '', /skill not loaded: my-skill/);
+
+  process.env.FAKE_PI_READ_SKILL = '1';
+  try {
+    const job2 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [presetRes.json.id], iterations: 1 });
+    assert.equal(job2.status, 201, JSON.stringify(job2.json));
+    const done2 = await waitForJob(job2.json.id);
+    assert.equal(done2.job.status, 'completed');
+    const exec = done2.executions.find(e => e.status === 'succeeded');
+    assert.deepEqual(exec.qualityStats.skillRootsExpected, ['my-skill']);
+    assert.deepEqual(exec.qualityStats.skillRootsLoaded, ['my-skill']);
+  } finally {
+    delete process.env.FAKE_PI_READ_SKILL;
+  }
+});
+
+test('executions fail when the solution does not pass the problem examples', async () => {
+  const setRes = await api('POST', '/api/task-sets', { name: 'VerifySet', problemIds: ['1'] });
+  assert.equal(setRes.status, 201, JSON.stringify(setRes.json));
+  const presetRes = await api('POST', '/api/presets', { name: 'VerifyPreset', provider: 'fake', modelId: 'fake/model-a' });
+  assert.equal(presetRes.status, 201, JSON.stringify(presetRes.json));
+
+  process.env.FAKE_PI_SOLUTION = 'wrong';
+  try {
+    const job1 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [presetRes.json.id], iterations: 1 });
+    assert.equal(job1.status, 201, JSON.stringify(job1.json));
+    const done1 = await waitForJob(job1.json.id);
+    assert.equal(done1.job.status, 'partly_completed');
+    assert.equal(done1.job.successful, 0);
+    for (const e of done1.executions) assert.match(e.error ?? '', /verification failed: 0 of 1 examples passed/);
+  } finally {
+    delete process.env.FAKE_PI_SOLUTION;
+  }
+
+  process.env.FAKE_PI_SOLUTION = 'correct';
+  try {
+    const job2 = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [presetRes.json.id], iterations: 1 });
+    assert.equal(job2.status, 201, JSON.stringify(job2.json));
+    const done2 = await waitForJob(job2.json.id);
+    assert.equal(done2.job.status, 'completed');
+    const exec = done2.executions.find(e => e.status === 'succeeded');
+    assert.equal(exec.qualityStats.verification.status, 'passed');
+    assert.equal(exec.qualityStats.verification.passed, 1);
+    assert.equal(exec.qualityStats.verification.total, 1);
+  } finally {
+    delete process.env.FAKE_PI_SOLUTION;
+  }
+});
+
+test('a job can override the model for that run only', async () => {
+  const setRes = await api('POST', '/api/task-sets', { name: 'ModelRunSett', problemIds: ['1', '2'] });
+  assert.equal(setRes.status, 201, JSON.stringify(setRes.json));
+  const groupRes = await api('POST', '/api/configuration-groups', { name: 'ModelRunGroup', provider: 'fake', modelId: 'fake/model-a' });
+  assert.equal(groupRes.status, 201, JSON.stringify(groupRes.json));
+  const group = groupRes.json;
+  const presetRes = await api('POST', '/api/presets', { name: 'ModelRunPreset', groupId: group.id });
+  assert.equal(presetRes.status, 201, JSON.stringify(presetRes.json));
+  const preset = presetRes.json;
+
+  const plain = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 2 });
+  assert.equal(plain.status, 201, JSON.stringify(plain.json));
+  const plainDone = await waitForJob(plain.json.id);
+  assert.equal(plainDone.configurations[0].modelId, 'fake/model-a');
+
+  const overridden = await api('POST', '/api/jobs', {
+    taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 1,
+    provider: 'fake', modelId: 'fake/model-b',
+  });
+  assert.equal(overridden.status, 201, JSON.stringify(overridden.json));
+  const overriddenDone = await waitForJob(overridden.json.id);
+  assert.equal(overriddenDone.configurations[0].modelId, 'fake/model-b');
+  assert.equal(overriddenDone.configurations[0].provider, 'fake');
+
+  const after = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 1 });
+  assert.equal(after.status, 201, JSON.stringify(after.json));
+  const afterDone = await waitForJob(after.json.id);
+  assert.equal(afterDone.configurations[0].modelId, 'fake/model-a', 'group model is unchanged by a per-run override');
+});
+
+test('group-models lists measured models most tested first', async () => {
+  const setRes = await api('POST', '/api/task-sets', { name: 'GroupModelsSett', problemIds: ['1', '2'] });
+  assert.equal(setRes.status, 201, JSON.stringify(setRes.json));
+  const groupRes = await api('POST', '/api/configuration-groups', { name: 'GroupModelsGroup', provider: 'fake', modelId: 'fake/model-a' });
+  assert.equal(groupRes.status, 201, JSON.stringify(groupRes.json));
+  const group = groupRes.json;
+  const presetRes = await api('POST', '/api/presets', { name: 'GroupModelsPreset', groupId: group.id });
+  assert.equal(presetRes.status, 201, JSON.stringify(presetRes.json));
+  const preset = presetRes.json;
+
+  const a = await api('POST', '/api/jobs', { taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 2 });
+  assert.equal(a.status, 201, JSON.stringify(a.json));
+  await waitForJob(a.json.id);
+  const b = await api('POST', '/api/jobs', {
+    taskSetId: setRes.json.id, presetIds: [preset.id], iterations: 1,
+    provider: 'fake', modelId: 'fake/model-b',
+  });
+  assert.equal(b.status, 201, JSON.stringify(b.json));
+  await waitForJob(b.json.id);
+
+  const models = await api('GET', `/api/results/group-models?groupId=${group.id}`);
+  assert.equal(models.status, 200, JSON.stringify(models.json));
+  assert.equal(models.json.items[0].modelId, 'fake/model-a');
+  assert.equal(models.json.items[0].executions, 4);
+  assert.equal(models.json.items[1].modelId, 'fake/model-b');
+  assert.equal(models.json.items[1].executions, 2);
+
+  const scoped = await api('GET', `/api/results/group-models?groupId=${group.id}&taskSetId=${setRes.json.id}`);
+  assert.equal(scoped.json.items[0].modelId, 'fake/model-a');
+  assert.equal((await api('GET', '/api/results/group-models')).status, 400);
+  assert.equal((await api('GET', '/api/results/group-models?groupId=missing')).status, 404);
 });

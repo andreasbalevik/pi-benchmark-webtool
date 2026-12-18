@@ -18,6 +18,7 @@ import {
   Breadcrumb, EmptyNotice, ErrorBanner, JobStatusBadge, Loading, NativeSelect, PageHeader, TableScroll,
   usePolling, fmtDate, fmtDuration,
 } from '../components';
+import { Ranking } from './Dashboard';
 
 function winnerOf(comparison: any, configurations: any[]) {
   return configurations.find((c) => c.snapshotId === comparison?.winnerSnapshotId) ?? null;
@@ -496,6 +497,26 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
 
 const ACTIVE_JOB_STATUSES = ['waiting', 'running', 'cancelling'];
 
+function ProjectedPlacement({ projection, navigate }: { projection: any; navigate: (p: string) => void }) {
+  const rows = projection?.rows ?? [];
+  if (!projection || !rows.some((r: any) => r.duration?.median != null || r.score != null)) return null;
+  return (
+    <VStack gap={3}>
+      <Heading level={2}>Projected placement</Heading>
+      <Text type="supporting">
+        Assumed final ranking in {projection.setName} if the current run continues like this.
+        Dashed rows come from this running job ({projection.job.succeeded} of {projection.job.planned} executions finished so far);
+        solid rows are finished results in the same group. Ranks use the same criteria as the final comparison.
+      </Text>
+      <Ranking
+        report={projection}
+        navigate={navigate}
+        link={(row: any) => `/results/config-group/${projection.groupId}?config=${encodeURIComponent(row.preset ?? row.id)}`}
+      />
+    </VStack>
+  );
+}
+
 export function JobResultsPage({ jobId, navigate }: { jobId: string; navigate: (p: string) => void }) {
   const [intervalMs, setIntervalMs] = useState(2000);
   const { data, error, loading, reload } = usePolling<any>(() => apiGet(`/api/jobs/${jobId}/comparison`), intervalMs, true);
@@ -517,6 +538,7 @@ export function JobResultsPage({ jobId, navigate }: { jobId: string; navigate: (
           description={`Live figures from the data available so far: ${succeeded} of ${planned} executions succeeded and the job is ${data.status}. Numbers update as executions finish; the final report is fixed when the job ends.`}
         />
       ) : null}
+    {isActive && data.projection ? <ProjectedPlacement projection={data.projection} navigate={navigate} /> : null}
     <ComparisonReport
       data={data}
       navigate={navigate}

@@ -11,7 +11,8 @@ import { Corpus, FORMATTER_VERSION, formatTaskText } from './corpus.mjs';
 import { Store, newId, nowIso } from './store.mjs';
 import { PiRunner, BASELINE, buildPiArgs } from './pi-runner.mjs';
 import { canonicalStringify, executionIdFor, sha256, summarizeExecutions, compareJob, median, jobNormalization, partitionArchivedJobs, skillVersionOrder, versionedSkillVersions, skillAndExtensionVersions, taskActivityStats, presetCoverage } from './reports.mjs';
-import { dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, versionSource } from './dashboard.mjs';
+import { dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, minimumBasisPlan, groupMinimumBasisPlan, versionSource, pendingCoverage, pendingForVersion, projectedComparison } from './dashboard.mjs';
+import { verifySolution } from './verify.mjs';
 import { zipArchive } from './zip.mjs';
 
 const JOB_STATUSES = ['waiting', 'running', 'cancelling', 'completed', 'partly_completed', 'cancelled', 'interrupted'];
@@ -101,6 +102,33 @@ function resolveSkillPath(settings, given) {
   return absolute;
 }
 
+// Benchmarks measure what a skill does when the model may use it, so the
+// staged copy drops frontmatter flags that hide the skill from the model
+// (disable-model-invocation, allow_implicit_invocation: false, and their
+// spelling variants). The frozen snapshot content and hash stay untouched;
+// only the file handed to Pi changes.
+const SKILL_INVOCATION_BLOCKERS = new Set([
+  'disable-model-invocation', 'disable_model_invocation',
+  'allow_implicit_invocation', 'allow-implicit-invocation',
+]);
+
+export function relaxSkillInvocation(content) {
+  if (typeof content !== 'string') return content;
+  const lines = content.split('\n');
+  if (lines[0]?.trim() !== '---') return content;
+  const end = lines.findIndex((line, i) => i > 0 && line.trim() === '---');
+  if (end === -1) return content;
+  const kept = lines.slice(0, end + 1).filter((line, i) => {
+    if (i === 0 || i === end) return true;
+    return !SKILL_INVOCATION_BLOCKERS.has(line.split(':')[0].trim().toLowerCase());
+  });
+  return [...kept, ...lines.slice(end + 1)].join('\n');
+}
+
+function stagedSkillContent(file) {
+  return path.basename(file.path) === 'SKILL.md' ? relaxSkillInvocation(file.content) : file.content;
+}
+
 // A skill may also be referenced by a GitHub blob/tree URL to a folder
 // containing SKILL.md, for example
 // https://github.com/owner/repo/blob/main/skills/my-skill/SKILL.md
@@ -119,6 +147,41 @@ export function parseSkillUrl(given) {
     folder: folderPath.split('/').pop(),
     repoUrl: `https://github.com/${owner}/${repo}.git`,
   };
+}
+
+// One global instructions file for a configuration: a GitHub blob URL
+// to a single file (AGENTS.md, copilot-instructions.md, and so on), or a
+// file:// URL to a local git repository with `#<path-in-repo>`. The file
+// is fetched and frozen into the snapshot like skill content, then
+// handed to Pi with --append-system-prompt on every run.
+export function parseGlobalInstructionsUrl(given) {
+  const raw = String(given ?? '').trim();
+  if (!raw) return null;
+  const local = /^file:\/\/(\/[^#]*)#(.+)$/.exec(raw);
+  if (local) {
+    const [, repoPath, filePath] = local;
+    if (!filePath || filePath.split('/').includes('..')) return null;
+    return { repoUrl: decodeURIComponent(repoPath), ref: null, filePath, source: decodeURIComponent(repoPath), url: raw };
+  }
+  const match = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/blob\/([^/]+)\/(.+)$/.exec(raw);
+  if (!match) return null;
+  const [, owner, repo, ref, filePath] = match;
+  if (!filePath || filePath.split('/').includes('..')) return null;
+  return {
+    owner, repo, ref, filePath,
+    repoUrl: `https://github.com/${owner}/${repo}.git`,
+    source: `https://github.com/${owner}/${repo}`,
+    url: raw,
+  };
+}
+
+export function sanitizeGlobalInstructionsUrl(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  if (!parseGlobalInstructionsUrl(raw)) {
+    throw httpError(400, `unsupported global instructions URL: ${raw} (use a GitHub blob URL to a file, for example https://github.com/owner/repo/blob/main/AGENTS.md)`);
+  }
+  return raw;
 }
 
 async function validateSkillPaths(settings, skillPaths) {
@@ -248,7 +311,59 @@ export async function captureSkillBundle(settings, skillPaths, revisions = []) {
   }
 }
 
+// Fetch the configured global instructions file (single-file clone,
+// same credential handling as skills) and return its frozen content
+// with the resolved commit. Returns null when nothing is configured.
+export async function captureGlobalInstructions(given) {
+  const raw = String(given ?? '').trim();
+  if (!raw) return null;
+  const url = parseGlobalInstructionsUrl(raw);
+  if (!url) throw httpError(400, `unsupported global instructions URL: ${raw}`);
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bench-global-'));
+  try {
+    try {
+      if (url.ref && /^[a-f0-9]{40}$/i.test(url.ref)) {
+        await execFileAsync('git', ['init', dir]);
+        await execFileAsync('git', ['-C', dir, 'fetch', '--depth', '1', url.repoUrl, url.ref], { timeout: 120000 });
+        await execFileAsync('git', ['-C', dir, 'checkout', '--detach', 'FETCH_HEAD']);
+      } else if (url.ref) {
+        await execFileAsync('git', ['clone', '--depth', '1', '--branch', url.ref, url.repoUrl, dir], { timeout: 120000 });
+      } else {
+        await execFileAsync('git', ['clone', '--depth', '1', url.repoUrl, dir], { timeout: 120000 });
+      }
+    } catch (err) {
+      throw httpError(503, `could not fetch global instructions ${raw}: ${String(err.stderr ?? err.message).trim().slice(0, 400)}`);
+    }
+    const revision = await gitRevision(dir, url.source);
+    let content;
+    try {
+      content = await readFile(path.join(dir, url.filePath), 'utf8');
+    } catch {
+      throw httpError(400, `global instructions file not found in repository: ${raw}`);
+    }
+    if (content.length > 1024 * 1024) throw httpError(400, 'global instructions file too large (max 1 MiB)');
+    return {
+      url: raw, source: url.source, path: url.filePath, ref: url.ref,
+      commit: revision.commit, committedAt: revision.committedAt,
+      sha256: sha256(content), content,
+    };
+  } finally {
+    try { await rm(dir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+  }
+}
+
 const execFileAsync = promisify(execFile);
+
+// Sources whose current commit differs from the measured snapshot (or
+// that were not part of the measured version at all).
+export function newerSources(current, measured) {
+  const measuredMap = new Map((measured ?? []).map((r) => [r.source, String(r.commit).toLowerCase()]));
+  const newer = [];
+  for (const [source, commit] of current) {
+    if (!measuredMap.has(source) || measuredMap.get(source) !== commit) newer.push(source);
+  }
+  return newer;
+}
 
 export function validatePackageSource(source) {
   const value = String(source).trim();
@@ -493,13 +608,14 @@ export async function createApp(overrides = {}) {
     };
   }
 
-  function configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved = []) {
+  function configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved = [], globalInstructions = null) {
     const contents = {
       provider: preset.provider,
       modelId: preset.modelId,
       noExtensions: preset.noExtensions,
       noBuiltinTools: preset.noBuiltinTools,
       includeContextFiles: Boolean(preset.includeContextFiles),
+      globalInstructions,
       packagesResolved,
       extensions: bundle.map((f) => ({ path: f.path, sha256: f.sha256, content: f.content })),
       skills: skillBundle.map((f) => ({ path: f.path, sha256: f.sha256, content: f.content })),
@@ -518,7 +634,8 @@ export async function createApp(overrides = {}) {
   function isPlainPiSnapshot(config) {
     return config?.noExtensions === true && !config.noBuiltinTools
       && !(config.extensions?.length) && !(config.skills?.length)
-      && !(config.packagesResolved?.length) && !config.includeContextFiles;
+      && !(config.packagesResolved?.length) && !config.includeContextFiles
+      && !config.globalInstructions?.content;
   }
 
   // The plain-Pi reference is always first in a job: snapshots are stored
@@ -571,7 +688,7 @@ export async function createApp(overrides = {}) {
     };
   }
 
-  async function prepareFreshJob({ taskSetId, presetIds, iterations }) {
+  async function prepareFreshJob({ taskSetId, presetIds, iterations, provider, modelId }) {
     if (!corpus.available) throw httpError(503, `corpus unavailable: ${corpus.error}`);
     const taskSet = store.getTaskSet(taskSetId);
     if (!taskSet) throw httpError(404, `unknown task set: ${taskSetId}`);
@@ -581,11 +698,16 @@ export async function createApp(overrides = {}) {
     if (taskSet.problemIds.length === 0) throw httpError(400, 'task set is empty');
 
     const active = new Map(store.listPresets().map(p => [p.id, p]));
-    const presets = presetIds.map((id) => {
+    let presets = presetIds.map((id) => {
       const preset = active.get(id);
       if (!preset) throw httpError(404, `unknown preset: ${id}`);
       return preset;
     });
+    // Model is chosen per run now; the group value is only the fallback.
+    if (provider || modelId) {
+      if (!provider || !modelId) throw httpError(400, 'provider and modelId must be given together');
+      presets = presets.map((p) => ({ ...p, provider, modelId }));
+    }
     await validateModelsAvailable(presets);
     let piVersion;
     try { piVersion = await runner.version(); }
@@ -613,7 +735,8 @@ export async function createApp(overrides = {}) {
       const { bundle: packageBundle, resolved: packagesResolved } = await capturePackages(settings, preset.packages ?? [], revisions);
       const bundle = [...pathBundle, ...packageBundle];
       const skillBundle = await captureSkillBundle(settings, preset.skillPaths ?? [], revisions);
-      const snapshot = configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved);
+      const globalInstructions = await captureGlobalInstructions(preset.globalInstructionsUrl);
+      const snapshot = configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved, globalInstructions);
       configSnapshots.push({ ...snapshot, revisions });
       store.recordPresetUsed(preset.id, bundle.map((f) => ({ path: f.path, sha256: f.sha256 })).filter(
         (f) => preset.extensionPaths.some((p) => path.basename(p) === path.basename(f.path))));
@@ -629,16 +752,22 @@ export async function createApp(overrides = {}) {
     for (const file of config.extensions ?? []) {
       const target = path.join(workspaceDir, '.bench', 'extensions', file.path);
       await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, file.content, 'utf8');
+      await writeFile(target, stagedSkillContent(file), 'utf8');
       stagedPaths.push(target);
     }
     for (const file of config.skills ?? []) {
       const target = path.join(workspaceDir, '.bench', 'skills', file.path);
       await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, file.content, 'utf8');
+      await writeFile(target, stagedSkillContent(file), 'utf8');
     }
     const stagedSkillPaths = [...new Set((config.skills ?? []).map((f) => f.path.split('/')[0]))]
       .map((root) => path.join(workspaceDir, '.bench', 'skills', root));
+    let globalInstructionsPath = null;
+    if (config.globalInstructions?.content) {
+      globalInstructionsPath = path.join(workspaceDir, '.bench', 'global-instructions.md');
+      await mkdir(path.dirname(globalInstructionsPath), { recursive: true });
+      await writeFile(globalInstructionsPath, config.globalInstructions.content, 'utf8');
+    }
     const controller = new AbortController();
     activeAborts.set(execution.id, controller);
     executionActivity.set(execution.id, Date.now());
@@ -647,7 +776,8 @@ export async function createApp(overrides = {}) {
     let result;
     try {
       result = await runner.run({
-        configArgs: buildPiArgs(config, stagedPaths, stagedSkillPaths),
+        configArgs: buildPiArgs(config, stagedPaths, stagedSkillPaths, globalInstructionsPath),
+        skillPaths: stagedSkillPaths,
         cwd: workspaceDir,
         taskText: item.text,
         timeoutMs: timeoutMsOverride ?? (config.limits?.timeLimitS ?? settings.timeLimitS) * 1000,
@@ -698,7 +828,33 @@ export async function createApp(overrides = {}) {
       status = 'succeeded';
     }
 
-    const qualityStats = await computeQualityStats(workspaceDir);
+    // A configured skill only counts when the model actually loaded its
+    // SKILL.md during this run; otherwise the execution fails here and
+    // the automatic retry pass gets one more attempt. The loaded roots
+    // are stored on qualityStats so older executions stay readable.
+    const skillRootsExpected = [...new Set((config.skills ?? []).map((f) => f.path.split('/')[0]))];
+    const skillRootsLoaded = result.skillRootsLoaded ?? [];
+    const missingSkills = skillRootsExpected.filter((r) => !skillRootsLoaded.includes(r));
+    if (status === 'succeeded' && missingSkills.length) {
+      status = 'failed';
+      error = `skill not loaded: ${missingSkills.join(', ')}`;
+    }
+    // Quality gate: run the produced solution against the problem's
+    // examples. A solution that answers wrongly fails here (and gets
+    // the automatic retry pass); unverifiable cases stay eligible.
+    let verification = { status: 'unverifiable', passed: 0, total: 0, detail: 'no problem record' };
+    try {
+      const problem = corpus.get(item.problemId);
+      if (problem) verification = await verifySolution({ workspaceDir, problem });
+    } catch { /* verification is best-effort */ }
+    if (status === 'succeeded' && verification.status === 'failed') {
+      status = 'failed';
+      error = `verification failed: ${verification.passed} of ${verification.total} examples passed`;
+    }
+    const qualityStats = {
+      ...(await computeQualityStats(workspaceDir)),
+      skillRootsExpected, skillRootsLoaded, verification,
+    };
     store.finishExecution(execution.id, {
       status, durationMs, stopReason: result.stopReason, error, reason,
       inputProof, usage: result.usage, cost: result.cost, activityStats: result.activityStats ?? null,
@@ -889,6 +1045,27 @@ export async function createApp(overrides = {}) {
     if (Boolean(snapshot.noExtensions) !== Boolean(preset.noExtensions)) return false;
     if (Boolean(snapshot.noBuiltinTools) !== Boolean(preset.noBuiltinTools)) return false;
     if (Boolean(snapshot.includeContextFiles) !== Boolean(preset.includeContextFiles)) return false;
+    const giUrl = preset.globalInstructionsUrl || '';
+    if (!giUrl) {
+      if (snapshot.globalInstructions) return false;
+    } else {
+      const parsed = parseGlobalInstructionsUrl(giUrl);
+      const snap = snapshot.globalInstructions;
+      if (!parsed || !snap || snap.url !== giUrl) return false;
+      try {
+        if (parsed.ref && /^[a-f0-9]{40}$/i.test(parsed.ref)) {
+          if (String(snap.commit).toLowerCase() !== parsed.ref.toLowerCase()) return false;
+        } else if (parsed.ref) {
+          const commit = await remoteCommit(parsed.repoUrl, parsed.ref);
+          if (!commit || commit !== String(snap.commit).toLowerCase()) return false;
+        } else {
+          const content = await readFile(path.join(parsed.repoUrl, parsed.filePath), 'utf8');
+          if (sha256(content) !== snap.sha256) return false;
+        }
+      } catch {
+        return false;
+      }
+    }
     try {
       const currentExt = await captureExtensionBundle(settings, preset.extensionPaths ?? []);
       const snapExt = new Map((snapshot.extensions ?? []).map((f) => [f.path, f.sha256]));
@@ -1086,6 +1263,7 @@ export async function createApp(overrides = {}) {
       await validateSkillPaths(settings, body.skillPaths);
     }
     if (body.packages !== undefined) normalizePackages(body.packages);
+    if (body.globalInstructionsUrl !== undefined) sanitizeGlobalInstructionsUrl(body.globalInstructionsUrl);
   }
 
   function selectedDefinitions(body) {
@@ -1111,6 +1289,7 @@ export async function createApp(overrides = {}) {
       skillPaths: (body.skillPaths ?? []).map(String), extensionPaths: (body.extensionPaths ?? []).map(String),
       noExtensions: Boolean(body.noExtensions), noBuiltinTools: Boolean(body.noBuiltinTools),
       includeContextFiles: Boolean(body.includeContextFiles),
+      globalInstructionsUrl: sanitizeGlobalInstructionsUrl(body.globalInstructionsUrl),
     };
     const id = current?.id ?? newId();
     store.transaction(() => store.saveDefinition(id, definition));
@@ -1174,6 +1353,7 @@ export async function createApp(overrides = {}) {
       packages: req.body.packages !== undefined ? normalizePackages(req.body.packages) : [],
       skillPaths: (req.body.skillPaths ?? []).map(String),
       includeContextFiles: Boolean(req.body.includeContextFiles),
+      globalInstructionsUrl: sanitizeGlobalInstructionsUrl(req.body.globalInstructionsUrl),
       groupId: req.body.groupId ? String(req.body.groupId) : undefined,
     }));
   }));
@@ -1193,6 +1373,7 @@ export async function createApp(overrides = {}) {
       packages: req.body.packages !== undefined ? normalizePackages(req.body.packages) : undefined,
       skillPaths: req.body.skillPaths !== undefined ? req.body.skillPaths.map(String) : undefined,
       includeContextFiles: req.body.includeContextFiles !== undefined ? Boolean(req.body.includeContextFiles) : undefined,
+      globalInstructionsUrl: req.body.globalInstructionsUrl !== undefined ? sanitizeGlobalInstructionsUrl(req.body.globalInstructionsUrl) : undefined,
       groupId: req.body.groupId ? String(req.body.groupId) : undefined,
     }));
   }));
@@ -1209,6 +1390,41 @@ export async function createApp(overrides = {}) {
     } catch (err) {
       res.status(503).json({ error: `Pi runtime unavailable: ${err.message}` });
     }
+  }));
+
+  // Models already measured in a group, most tested first. New run
+  // defaults to the top entry that Pi currently offers.
+  app.get('/api/results/group-models', wrap(async (req, res) => {
+    const groupId = String(req.query.groupId ?? '');
+    const taskSetId = req.query.taskSetId ? String(req.query.taskSetId) : null;
+    if (!groupId) throw httpError(400, 'groupId is required');
+    const group = store.getGroup(groupId);
+    if (!group) throw httpError(404, `unknown configuration group: ${groupId}`);
+    const memberIds = new Set(group.members.map((m) => m.id));
+    const byModel = new Map();
+    const jobs = partitionArchivedJobs(store.jobsForResults()).visible
+      .filter((j) => TERMINAL_JOB_STATUSES.has(j.status) && (!taskSetId || j.taskSetId === taskSetId));
+    for (const job of jobs) {
+      const snapshots = new Map((job.configSnapshots ?? [])
+        .filter((c) => memberIds.has(c.presetId)).map((c) => [c.snapshotId, c]));
+      if (!snapshots.size) continue;
+      for (const e of job.executions ?? []) {
+        if (e.status !== 'succeeded') continue;
+        const c = snapshots.get(e.configSnapshotId);
+        if (!c) continue;
+        const key = `${c.provider ?? ''}::${c.modelId ?? ''}`;
+        const entry = byModel.get(key)
+          ?? { provider: c.provider ?? '', modelId: c.modelId ?? '', executions: 0, jobIds: new Set(), latest: '' };
+        entry.executions += 1;
+        entry.jobIds.add(job.id);
+        if (job.createdAt > entry.latest) entry.latest = job.createdAt;
+        byModel.set(key, entry);
+      }
+    }
+    const items = [...byModel.values()]
+      .map(({ provider, modelId, executions, jobIds, latest }) => ({ provider, modelId, executions, jobCount: jobIds.size, latest }))
+      .sort((a, b) => b.executions - a.executions || b.latest.localeCompare(a.latest));
+    res.json({ items });
   }));
 
   app.get('/api/jobs/preview', wrap(async (req, res) => {
@@ -1278,6 +1494,8 @@ export async function createApp(overrides = {}) {
       taskSetId: String(req.body.taskSetId),
       presetIds,
       iterations: Number(req.body.iterations),
+      provider: req.body.provider ? String(req.body.provider) : undefined,
+      modelId: req.body.modelId ? String(req.body.modelId) : undefined,
     });
     store.createJob(job, executions);
     res.status(201).json(jobSummary(store.getJob(job.id)));
@@ -1316,7 +1534,20 @@ export async function createApp(overrides = {}) {
     const finishedVisible = partitionArchivedJobs(store.jobsForResults()).visible
       .filter((j) => TERMINAL_JOB_STATUSES.has(j.status));
     const orderPool = finishedVisible.some((j) => j.id === job.id) ? finishedVisible : [...finishedVisible, job];
-    res.json(compareJob(job, skillVersionOrder(orderPool)));
+    const result = compareJob(job, skillVersionOrder(orderPool));
+    if (!TERMINAL_JOB_STATUSES.has(job.status)) {
+      // Preview only: where this run is headed in the group's final
+      // side-by-side comparison, with dashed provisional rows.
+      const groups = store.listGroups(true);
+      const presetId = job.configSnapshots?.[0]?.presetId;
+      const group = groups.find((g) => g.members.some((m) => m.id === presetId));
+      if (group) {
+        const pool = store.jobsForResults();
+        const withJob = pool.some((j) => j.id === job.id) ? pool.map((j) => (j.id === job.id ? job : j)) : [...pool, job];
+        result.projection = projectedComparison(withJob, groups, group.id, job.id);
+      }
+    }
+    res.json(result);
   });
 
   app.get('/api/jobs/:id/status', (req, res) => {
@@ -1673,7 +1904,8 @@ export async function createApp(overrides = {}) {
 
   app.get('/api/results/dashboard', wrap(async (req, res) => {
     const key = req.query.groupId ? String(req.query.groupId) : null;
-    const items = dashboardResults(store.jobsForResults(), store.listGroups(true), key);
+    const items = dashboardResults(store.jobsForResults(), store.listGroups(true), key,
+      (problemId) => corpus.get(problemId)?.difficulty ?? null);
     if (key && !items.length) throw httpError(404, 'Unknown result group');
     res.json({ items });
   }));
@@ -1693,14 +1925,34 @@ export async function createApp(overrides = {}) {
     res.json(equalizationPlan(store.jobsForResults(), store.listGroups(true), groupId, presetId));
   }));
 
+  // Freeze a preset's current setup for a configuration that has no
+  // measurements yet, mirroring prepareFreshJob's per-preset capture.
+  async function freezeCurrentPreset(presetId) {
+    const preset = store.getPreset(presetId);
+    if (!preset) throw httpError(404, `unknown preset: ${presetId}`);
+    await validateModelsAvailable([preset]);
+    let piVersion;
+    try { piVersion = await runner.version(); }
+    catch (err) { throw httpError(503, `Pi runtime unavailable: ${err.message}`); }
+    const pathBundle = await captureExtensionBundle(settings, preset.extensionPaths);
+    const revisions = [];
+    const { bundle: packageBundle, resolved: packagesResolved } = await capturePackages(settings, preset.packages ?? [], revisions);
+    const bundle = [...pathBundle, ...packageBundle];
+    const skillBundle = await captureSkillBundle(settings, preset.skillPaths ?? [], revisions);
+    const globalInstructions = await captureGlobalInstructions(preset.globalInstructionsUrl);
+    const snapshot = configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved, globalInstructions);
+    return { ...snapshot, revisions };
+  }
+
   async function createEqualizeJob({ groupId, presetId, versionId, setKey, missing }) {
     const source = versionSource(store.jobsForResults(), store.listGroups(true), groupId, presetId, versionId, setKey);
     if (!source) throw httpError(404, 'version snapshot not found');
-    await validateModelsAvailable([source.snapshot]);
+    const snapshot = source.snapshot ?? await freezeCurrentPreset(presetId);
+    await validateModelsAvailable([snapshot]);
     const { job, executions } = buildJobRecord({
       taskSetId: source.taskSetId,
       taskSnapshot: source.taskSetSnapshot,
-      configSnapshots: [{ ...source.snapshot, snapshotId: newId() }],
+      configSnapshots: [{ ...snapshot, snapshotId: newId() }],
       iterations: Math.max(...missing.map((s) => s.iteration)),
       slots: missing,
     });
@@ -1774,6 +2026,136 @@ export async function createApp(overrides = {}) {
     store.createJob(job, executions);
     wake();
     res.status(201).json(jobSummary(store.getJob(job.id)));
+  }));
+
+  // Minimum basis: the smallest run set that gives every version shared
+  // measurements in the strongest task set (core tasks, iterations 1-2).
+  app.get('/api/results/equalize-minimum', wrap(async (req, res) => {
+    const groupId = String(req.query.groupId ?? '');
+    const presetId = String(req.query.presetId ?? '');
+    if (!groupId || !presetId) throw httpError(400, 'groupId and presetId are required');
+    res.json(minimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId, presetId));
+  }));
+
+  app.post('/api/results/equalize-minimum', wrap(async (req, res) => {
+    requireFields(req.body, ['groupId', 'presetId']);
+    const groupId = String(req.body.groupId);
+    const presetId = String(req.body.presetId);
+    const plan = minimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId, presetId);
+    if (!plan.primarySet) throw httpError(404, 'no task set with measurements for this configuration or its group');
+    const needing = plan.versions.filter((v) => v.missing.length);
+    if (!needing.length) throw httpError(409, `every version already has the minimum basis in ${plan.primarySet.setName}`);
+    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey);
+    const jobs = [];
+    for (const version of needing) {
+      const { slots } = pendingForVersion(coverage, presetId, version.versionId);
+      const missing = version.missing.filter((m) => !slots.has(m.ordinal + '|' + m.iteration));
+      if (!missing.length) continue;
+      jobs.push(await createEqualizeJob({
+        groupId, presetId, versionId: version.versionId, setKey: plan.primarySet.setKey, missing,
+      }));
+    }
+    if (!jobs.length) throw httpError(409, 'the missing tests are already covered by queued or running jobs');
+    res.status(201).json({ jobs, primarySet: plan.primarySet });
+  }));
+
+  // A measured version is only the newest one until its source moves:
+  // resolve current skill/package commits (ls-remote, cached 10 min)
+  // and flag presets whose source has a newer version to measure.
+  const upstreamCache = new Map();
+  async function currentSourceCommits(preset) {
+    const key = JSON.stringify([preset.skillPaths ?? [], preset.packages ?? [], preset.globalInstructionsUrl ?? '']);
+    const hit = upstreamCache.get(preset.id);
+    if (hit && hit.key === key && Date.now() - hit.at < 10 * 60 * 1000) return hit.commits;
+    const commits = new Map();
+    for (const givenRaw of preset.skillPaths ?? []) {
+      const url = parseSkillUrl(String(givenRaw));
+      if (!url) continue;
+      try {
+        const commit = /^[a-f0-9]{40}$/i.test(url.ref) ? url.ref.toLowerCase() : await remoteCommit(url.repoUrl, url.ref);
+        if (commit) commits.set(url.repoUrl.slice(0, -4), commit.toLowerCase());
+      } catch { /* unreachable source reads as unknown */ }
+    }
+    for (const pkg of preset.packages ?? []) {
+      let source = null;
+      try { source = validatePackageSource(pkg.source ?? pkg); } catch { continue; }
+      if (!/^https:\/\/github\.com\//.test(source)) continue;
+      try {
+        const commit = await remoteCommit(source, 'HEAD');
+        if (commit) commits.set(source, commit.toLowerCase());
+      } catch { /* unreachable source reads as unknown */ }
+    }
+    const gi = parseGlobalInstructionsUrl(preset.globalInstructionsUrl ?? '');
+    if (gi?.ref) {
+      try {
+        const commit = /^[a-f0-9]{40}$/i.test(gi.ref) ? gi.ref.toLowerCase() : await remoteCommit(gi.repoUrl, gi.ref);
+        if (commit) commits.set(gi.source, commit.toLowerCase());
+      } catch { /* unreachable source reads as unknown */ }
+    }
+    upstreamCache.set(preset.id, { key, at: Date.now(), commits });
+    return commits;
+  }
+
+  async function withUpstreamVersions(plan, groupId) {
+    if (!plan.primarySet) return plan;
+    const allSlots = (plan.primarySet.coreOrdinals ?? []).flatMap((o) => [1, 2].map((i) => ({ ordinal: o, iteration: i })));
+    if (!allSlots.length) return plan;
+    let coverage = null;
+    for (const entry of plan.presets) {
+      if (entry.unmeasured || entry.versionId === null) continue;
+      const preset = store.getPreset(entry.presetId);
+      if (!preset) continue;
+      const current = await currentSourceCommits(preset);
+      if (!current.size) continue;
+      const measured = [
+        ...(entry.revisions ?? []).filter((r) => r.commit).map((r) => ({ source: r.source, commit: String(r.commit) })),
+        ...(entry.packages ?? []).filter((p) => p.commit).map((p) => ({ source: p.source, commit: String(p.commit) })),
+        ...(entry.globalInstructions?.commit ? [{ source: entry.globalInstructions.source, commit: String(entry.globalInstructions.commit) }] : []),
+      ];
+      const newer = newerSources(current, measured);
+      if (!newer.length) continue;
+      entry.upstreamNewer = true;
+      entry.newerSources = newer;
+      entry.missing = allSlots;
+      entry.missingCount = allSlots.length;
+      coverage ??= pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey);
+      const pend = pendingForVersion(coverage, entry.presetId, null);
+      entry.pendingCount = allSlots.filter((m) => pend.slots.has(m.ordinal + '|' + m.iteration)).length;
+      entry.pendingJobIds = entry.pendingCount ? pend.jobIds : [];
+    }
+    return plan;
+  }
+
+  app.get('/api/results/equalize-group-minimum', wrap(async (req, res) => {
+    const groupId = String(req.query.groupId ?? '');
+    if (!groupId) throw httpError(400, 'groupId is required');
+    res.json(await withUpstreamVersions(
+      groupMinimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId), groupId));
+  }));
+
+  app.post('/api/results/equalize-group-minimum', wrap(async (req, res) => {
+    requireFields(req.body, ['groupId']);
+    const groupId = String(req.body.groupId);
+    const plan = await withUpstreamVersions(
+      groupMinimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId), groupId);
+    if (!plan.primarySet) throw httpError(404, 'no task set with measurements for this group');
+    const needing = plan.presets.filter((p) => p.missing.length);
+    if (!needing.length) throw httpError(409, `every newest version already has the minimum basis in ${plan.primarySet.setName}`);
+    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey);
+    const jobs = [];
+    for (const preset of needing) {
+      // A newer source version has no frozen snapshot yet: freeze the
+      // current setup, exactly like a never-measured configuration.
+      const versionId = preset.upstreamNewer ? null : preset.versionId;
+      const { slots } = pendingForVersion(coverage, preset.presetId, versionId);
+      const missing = preset.missing.filter((m) => !slots.has(m.ordinal + '|' + m.iteration));
+      if (!missing.length) continue;
+      jobs.push(await createEqualizeJob({
+        groupId, presetId: preset.presetId, versionId, setKey: plan.primarySet.setKey, missing,
+      }));
+    }
+    if (!jobs.length) throw httpError(409, 'the missing tests are already covered by queued or running jobs');
+    res.status(201).json({ jobs, primarySet: plan.primarySet });
   }));
 
   // Versions of each skill/extension folder in one result group (or all
