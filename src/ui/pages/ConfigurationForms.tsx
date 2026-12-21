@@ -8,7 +8,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { Plus, X } from 'lucide-react';
 import { apiGet, apiSend } from '../api';
-import { Breadcrumb, ErrorBanner, Loading, NativeSelect, PageHeader, clearDraft, loadDraft, saveDraft, usePolling } from '../components';
+import { Breadcrumb, ErrorBanner, Loading, NativeSelect, PageHeader, SetupForm, FormPanel, clearDraft, loadDraft, saveDraft, usePolling } from '../components';
 import type { Definition, Group } from './ConfigurationsPage';
 
 type Navigate = (path: string) => void;
@@ -66,10 +66,10 @@ export function GroupFormPage({ groupId, navigate }: { groupId: string | null; n
   const reference = !groupId || data.current?.members.some(m => !m.libraryId);
 
   return (
-    <VStack maxWidth={720} gap={5}>
+    <SetupForm>
       <Breadcrumb items={[{ label: 'Groups', path: groupList }, { label: title }]} navigate={navigate} />
       <PageHeader title={title} />
-      <VStack gap={4} className="panel" padding={5}>
+      <FormPanel>
         <TextInput label="Group name" value={form.name} onChange={name => change({ name })} />
         {modelsList.length ? (
           <NativeSelect label="Model" value={String(model)} onChange={index => {
@@ -92,7 +92,7 @@ export function GroupFormPage({ groupId, navigate }: { groupId: string | null; n
         </details>
         <VStack gap={2}>
           <Heading level={2}>Configurations</Heading>
-          {reference && <Text type="supporting">Plain Pi runs first as the reference.</Text>}
+          {reference && <Text type="supporting">Plain Pi is the reference.</Text>}
           {form.libraryIds.map(id => {
             const name = data.library.find(d => d.id === id)?.name ?? 'Missing configuration';
             return <HStack className="linked-config" key={id} vAlign="center" hAlign="between">
@@ -119,8 +119,8 @@ export function GroupFormPage({ groupId, navigate }: { groupId: string | null; n
           <Button label="Save group" variant="primary" isLoading={saving} isDisabled={!form.name.trim() || !form.modelId.trim() || !form.provider.trim()} onClick={save} />
           <Button label="Cancel" variant="ghost" onClick={finish} />
         </HStack>
-      </VStack>
-    </VStack>
+      </FormPanel>
+    </SetupForm>
   );
 }
 
@@ -239,10 +239,10 @@ export function PresetFormPage({ presetId, initialGroupId, navigate }: {
   };
   const title = presetId ? 'Edit configuration' : 'New configuration';
   return (
-    <VStack gap={5} maxWidth={720}>
+    <SetupForm>
       <Breadcrumb items={[{ label: initialGroupId ? 'Group' : 'Configurations', path: back }, { label: title }]} navigate={navigate} />
       <PageHeader title={title} description={presetId ? 'Changes apply to future runs in every linked group.' : 'Add GitHub links. Choose the model when you create a group.'} />
-      <VStack gap={5} className="panel" padding={5}>
+      <FormPanel>
         <TextInput label="Name" placeholder="Configuration name" value={form.name} onChange={changeName} />
         <TextInput label="Global instructions" placeholder="https://github.com/owner/repo/blob/main/AGENTS.md"
           value={form.globalInstructionsUrl ?? ''}
@@ -268,7 +268,7 @@ export function PresetFormPage({ presetId, initialGroupId, navigate }: {
           <Button label="Save configuration" variant="primary" isLoading={saving} isDisabled={!form.name.trim()} onClick={save} />
           <Button label="Cancel" variant="ghost" onClick={() => finish()} />
         </HStack>
-      </VStack>
-    </VStack>
+      </FormPanel>
+    </SetupForm>
   );
 }

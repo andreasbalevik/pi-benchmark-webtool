@@ -13,12 +13,13 @@ Minimal local setup for the benchmark tool. Nothing in `data/corpus/` or
   directory, committed). It records the revision and, per file, SHA-256 plus
   `problem_id`, `frontend_id` and `problem_slug`.
 
-Recreate or verify the setup from the repository root:
+Docker builds include the validated problems. For native use, run this from the repository root:
 
 ```sh
-git clone --depth 1 https://github.com/neenza/leetcode-problems.git data/corpus/leetcode-problems
-python3 scripts/corpus.py validate data/corpus/leetcode-problems data/corpus-manifest.json
+npm run corpus
 ```
+
+This fetches the pinned commit into a temporary directory and checks every file before installation. If the target already exists, the command only validates it. If validation fails, move the existing directory aside before retrying.
 
 Regenerate the manifest only when deliberately pinning a new revision:
 

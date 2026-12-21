@@ -1,6 +1,14 @@
 import { defineTheme } from '@astryxdesign/core/theme';
 import { themes, defaultThemeSlug } from '../../astryx-themes.js';
 
+declare module '@astryxdesign/core/Text' {
+  interface TextColorMap {
+    success: true;
+    warning: true;
+    error: true;
+  }
+}
+
 export const benchmarkTheme = defineTheme({
   name: 'benchmark',
   extends: themes[defaultThemeSlug],
@@ -32,6 +40,11 @@ export const benchmarkTheme = defineTheme({
     '--text-heading-1-size': '1.875rem',
   },
   components: {
+    text: {
+      'color:success': { color: 'var(--color-text-success)' },
+      'color:warning': { color: 'var(--color-text-warning)' },
+      'color:error': { color: 'var(--color-text-error)' },
+    },
     'side-nav': { base: { backgroundColor: 'var(--color-background-card)' } },
     'side-nav-item': {
       selected: {

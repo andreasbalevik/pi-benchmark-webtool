@@ -1,13 +1,12 @@
 import { useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
-import { Card } from '@astryxdesign/core/Card';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { apiGet, apiSend } from '../api';
-import { Breadcrumb, CodeBlock, ConfirmDialog, ErrorBanner, Loading, PageHeader, usePolling } from '../components';
+import { Breadcrumb, CodeBlock, ConfirmDialog, ErrorBanner, Loading, PageHeader, SetupForm, FormPanel, usePolling } from '../components';
 import { ProblemSearch } from './TaskSetsPage';
 
 export default function TaskSetEditorPage({ setId, navigate }: { setId: string; navigate: (p: string) => void }) {
@@ -16,7 +15,6 @@ export default function TaskSetEditorPage({ setId, navigate }: { setId: string; 
   const [items, setItems] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [previewId, setPreviewId] = useState<string | null>(null);
   const [preview, setPreview] = useState<any>(null);
 
   const data = loaded.data;
@@ -45,7 +43,6 @@ export default function TaskSetEditorPage({ setId, navigate }: { setId: string; 
   };
 
   const showPreview = async (problemId: string) => {
-    setPreviewId(problemId);
     try {
       setPreview(await apiGet(`/api/corpus/problems/${problemId}`));
     } catch (err) {
@@ -57,27 +54,33 @@ export default function TaskSetEditorPage({ setId, navigate }: { setId: string; 
   if (!data) return <ErrorBanner error={loaded.error ?? 'Task set not found.'} onRetry={loaded.reload} />;
 
   return (
-    <VStack gap={4}>
+    <SetupForm>
       <Breadcrumb items={[{ label: 'Task sets', path: '/task-sets' }, { label: currentName || 'Task sets' }]} navigate={navigate} />
-      <PageHeader title={currentName || 'Task sets'} description={`${currentItems.length} tasks in order. Changes apply when you save.`} />
+      <PageHeader title={currentName || 'Task sets'} description={`${currentItems.length} ${currentItems.length === 1 ? 'task' : 'tasks'} in order. Changes apply when you save.`} />
       <ErrorBanner error={error ?? loaded.error} onRetry={loaded.reload} />
 
-      <Card>
-        <VStack gap={3}>
+      <FormPanel>
           <Heading level={2}>Name and order</Heading>
           <TextInput label="Name" value={currentName} onChange={setName} />
           {!currentName.trim() ? <Text type="supporting">A name is required.</Text> : null}
-          <ol className="plain-list">
+          <ol className="task-list">
             {currentItems.map((problemId, index) => {
               const title = titleById.get(problemId);
+              const meta = data.problems?.find((p: any) => p.problemId === problemId);
               return (
                 <li key={problemId}>
-                  <Text type="body">#{index + 1} · {title ?? problemId}</Text>{' '}
-                  {title ? <Text type="supporting">({problemId})</Text> : null}{' '}
-                  <Button label="Preview" variant="ghost" onClick={() => void showPreview(problemId)} />{' '}
-                  <Button label="Up" variant="ghost" isDisabled={index === 0} onClick={() => move(index, -1)} />{' '}
-                  <Button label="Down" variant="ghost" isDisabled={index === currentItems.length - 1} onClick={() => move(index, 1)} />{' '}
-                  <Button label="Remove" variant="ghost" onClick={() => setItems(currentItems.filter((p) => p !== problemId))} />
+                  <HStack gap={2} wrap="wrap" vAlign="center">
+                    <VStack gap={1} className="row-title">
+                      <Text weight="medium">#{index + 1} · {title ?? problemId}</Text>
+                      {title && <Text type="supporting">{meta?.category ? meta.category + ' · ' + meta.difficulty : '(' + problemId + ')'}</Text>}
+                    </VStack>
+                    <HStack gap={1} wrap="wrap">
+                      <Button label="Preview" size="sm" variant="ghost" onClick={() => void showPreview(problemId)} />
+                      <Button label="Up" size="sm" variant="ghost" isDisabled={index === 0} onClick={() => move(index, -1)} />
+                      <Button label="Down" size="sm" variant="ghost" isDisabled={index === currentItems.length - 1} onClick={() => move(index, 1)} />
+                      <Button label="Remove" size="sm" variant="ghost" onClick={() => setItems(currentItems.filter((p) => p !== problemId))} />
+                    </HStack>
+                  </HStack>
                 </li>
               );
             })}
@@ -92,26 +95,28 @@ export default function TaskSetEditorPage({ setId, navigate }: { setId: string; 
             }} />
             <Button label="Delete set" variant="destructive" onClick={() => setDeleting(true)} />
           </HStack>
-        </VStack>
-      </Card>
+      </FormPanel>
 
-      <Card>
-        <VStack gap={3}>
+      <FormPanel>
           <Heading level={2}>Add tasks</Heading>
           <ProblemSearch exclude={currentItems} onAdd={(id) => setItems([...currentItems, id])} />
-        </VStack>
-      </Card>
+      </FormPanel>
 
       {preview ? (
-        <Card>
-          <VStack gap={2}>
+        <FormPanel>
             <Heading level={2}>{preview.title ?? 'Preview'}</Heading>
-            {preview.error ? <Text type="supporting">{preview.error}</Text> : <CodeBlock text={preview.text} />}
-          </VStack>
-        </Card>
+            {preview.category && <Text type="supporting">{preview.category} · {preview.difficulty} · {(preview.followUps?.length ?? 0) + 1} prompt(s)</Text>}
+            {preview.error ? <ErrorBanner error={preview.error} /> : <CodeBlock text={preview.text} />}
+            {preview.followUps?.map((prompt: string, i: number) => <details key={i}>
+              <summary>Prompt {i+2}</summary><CodeBlock text={prompt} />
+            </details>)}
+            {Object.entries(preview.workspace ?? {}).map(([file, content]) => <details key={file}>
+              <summary>{file}</summary><CodeBlock text={String(content)} />
+            </details>)}
+        </FormPanel>
       ) : null}
 
-      <ConfirmDialog
+      <ConfirmDialog isDestructive
         isOpen={deleting}
         title="Delete the task set?"
         body="The set is deleted. Old jobs still show the task text they used."
@@ -124,6 +129,6 @@ export default function TaskSetEditorPage({ setId, navigate }: { setId: string; 
             .catch((err) => setError(err instanceof Error ? err.message : String(err)));
         }}
       />
-    </VStack>
+    </SetupForm>
   );
 }

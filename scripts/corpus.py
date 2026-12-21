@@ -5,12 +5,15 @@ Implements corpus manifest v1 and formatter leetcode-task-text/v1 as defined
 in specs/001-task-sets/plan.md. Standard library only.
 
 Usage:
+  python3 scripts/corpus.py setup <corpus-dir> <manifest-path>
   python3 scripts/corpus.py manifest <corpus-dir> <manifest-path> <revision>
   python3 scripts/corpus.py validate <corpus-dir> <manifest-path>
 """
 import hashlib
 import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 FORMATTER_VERSION = "leetcode-task-text/v1"
@@ -72,7 +75,7 @@ def check_problem(problem):
 
 
 def main():
-    if len(sys.argv) < 4 or sys.argv[1] not in ("manifest", "validate"):
+    if len(sys.argv) < 4 or sys.argv[1] not in ("manifest", "validate", "setup"):
         print(__doc__)
         return 2
     mode, corpus_dir, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -87,8 +90,32 @@ def main():
               f"revision {manifest['revision']}")
         return 0
 
-    records = load_problems(corpus_dir)
+    target = Path(corpus_dir)
     manifest = json.loads(Path(manifest_path).read_text())
+    if mode == "setup" and not target.exists() and not target.is_symlink():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            checkout = Path(tmp) / "checkout"
+            try:
+                subprocess.run(["git", "init", "-q", checkout], check=True)
+                subprocess.run(["git", "fetch", "--depth=1",
+                                "https://github.com/neenza/leetcode-problems.git",
+                                manifest["revision"]], cwd=checkout, check=True)
+                subprocess.run(["git", "-c", "core.autocrlf=false", "checkout",
+                                "--detach", "FETCH_HEAD"], cwd=checkout, check=True)
+                if validate(checkout, manifest):
+                    return 1
+                checkout.rename(target)
+                return 0
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"Corpus setup failed: {error}", file=sys.stderr)
+                return 1
+
+    return validate(target, manifest)
+
+
+def validate(corpus_dir, manifest):
+    records = load_problems(corpus_dir)
 
     manifest_files = {e["file"]: e for e in manifest["files"]}
     actual_files = {name for name, _, _ in records}

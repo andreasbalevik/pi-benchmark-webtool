@@ -1,5 +1,4 @@
-import { useState, type MouseEvent } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
+import { useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -9,8 +8,8 @@ import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { apiSend, apiGet } from '../api';
 import {
-  Breadcrumb, ConfirmDialog, ElapsedTime, ErrorBanner, ExecStatusBadge, IdleAge, JobStatusBadge, Loading,
-  PageHeader, TableScroll, usePolling, fmtDate, fmtDuration, JOB_STATUS_LABEL,
+  Breadcrumb, StatusText, ConfirmDialog, ElapsedTime, ErrorBanner, ExecStatus, IdleAge, JobStatus, Loading,
+  PageHeader, TableScroll, usePolling, fmtDate, fmtDuration, commitUrl, follow,
 } from '../components';
 
 const ACTIVE = ['waiting', 'running', 'cancelling'];
@@ -91,8 +90,8 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
       key: '_status', header: 'Status',
       renderCell: (r: any) => (
         <HStack gap={2} vAlign="center" wrap="wrap">
-          <ExecStatusBadge status={r._status} />
-          {r._superseded ? <Badge variant="neutral" label="Superseded" /> : null}
+          <ExecStatus status={r._status} />
+          {r._superseded ? <StatusText>Superseded</StatusText> : null}
         </HStack>
       ),
     },
@@ -118,22 +117,12 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
     },
   ];
 
-  const followLink = (path: string) => (event: MouseEvent) => {
-    if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
-    event.preventDefault();
-    navigate(path);
-  };
-  const commitUrl = (source: string | undefined, commit: string | undefined) => {
-    if (!source || !commit) return null;
-    const repo = source.replace(/\/$/, '').replace(/\.git$/, '');
-    return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(repo) ? repo + '/commit/' + commit : null;
-  };
   const groupName = configurations[0]?.groupName as string | undefined;
   const title = groupName ? `${job.taskSetName} · ${groupName}` : job.taskSetName;
   return (
-    <VStack gap={4}>
-      <Breadcrumb items={[{ label: 'Jobs', path: '/jobs' }, { label: title }]} navigate={navigate} />
-      <PageHeader title={title} description={`${fmtDate(job.createdAt)} · ${job.iterations} iterations · ${job.planned} planned executions`} />
+    <VStack gap={5}>
+      <Breadcrumb items={[{ label: 'Run', path: '/jobs' }, { label: title }]} navigate={navigate} />
+      <PageHeader title={title} description={`${fmtDate(job.createdAt)} · ${job.iterations} ${job.iterations === 1 ? 'iteration' : 'iterations'} · ${job.planned} planned ${job.planned === 1 ? 'execution' : 'executions'}`} />
       <ErrorBanner error={error} onRetry={reload} />
       <Card padding={4}>
         <VStack gap={2}>
@@ -145,7 +134,7 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
             return (
               <HStack key={c.snapshotId} gap={2} vAlign="center" wrap="wrap">
                 {resultsPath
-                  ? <a href={resultsPath} onClick={followLink(resultsPath)}>{c.name}</a>
+                  ? <a href={resultsPath} onClick={follow(navigate, resultsPath)}>{c.name}</a>
                   : <Text weight="semibold">{c.name}</Text>}
                 <Text type="supporting">{c.provider}/{c.modelId}{c.groupName ? ' · ' + c.groupName : ''}</Text>
                 {(c.skillVersions ?? []).map((s: any) => {
@@ -153,12 +142,15 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
                   const url = commitUrl(rev?.source, rev?.commit);
                   return (
                     <Text key={s.folder} type="supporting">
-                      {s.folder} v{s.version ?? '?'} · {url
+                      {s.folder} skill v{s.version ?? '?'} · {url
                         ? <a href={url} target="_blank" rel="noreferrer" title={'Open GitHub commit ' + rev.commit}>{rev.commit.slice(0, 8)}</a>
                         : (s.sha256 ?? '').slice(0, 8)}
                     </Text>
                   );
                 })}
+                {c.globalInstructions && (
+                  <Text type="supporting">instructions v{c.globalInstructionsVersion ?? '?'} · {c.globalInstructions.path}</Text>
+                )}
                 {(c.packagesResolved ?? []).map((p: any) => {
                   const url = commitUrl(p.source, p.commit);
                   return (
@@ -178,9 +170,9 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
         </VStack>
       </Card>
       <HStack gap={2} wrap="wrap" vAlign="center">
-        <JobStatusBadge status={job.status} />
-        {job.archivedAt ? <Badge variant="neutral" label="Archived" /> : null}
-        {job.finalized ? <Badge variant="neutral" label="Completed as-is" /> : null}
+        <JobStatus status={job.status} />
+        {job.archivedAt ? <StatusText>Archived</StatusText> : null}
+        {job.finalized ? <StatusText>Completed as-is</StatusText> : null}
         <Text type="supporting">
           {job.successful}/{job.planned} succeeded
           {job.status === 'cancelling' ? ' · cancellation in progress: the running execution is aborted' : ''}
@@ -192,7 +184,7 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
             <ElapsedTime startedAt={job.startedAt} />
           </>
         ) : null}
-        {job.replayedFromJobId ? <Badge variant="info" label="Exact rerun" /> : null}
+        {job.replayedFromJobId ? <StatusText color="accent">Exact rerun</StatusText> : null}
 
       </HStack>
       <VStack maxWidth={640}>
@@ -236,13 +228,9 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
         </Text>
       ) : null}
       <Card padding={0}>
-        <TableScroll><Table data={rows} columns={columns as any} idKey="id" emptyState="No executions yet." /></TableScroll>
+        <TableScroll minWidth={840}><Table data={rows} columns={columns as any} idKey="id" emptyState="No executions yet." /></TableScroll>
       </Card>
-      <Text type="supporting">
-        Status: {JOB_STATUS_LABEL[job.status] ?? job.status}
-        {data.nextCursor ? ' · Showing the first 200 executions; open an execution for details.' : ''}
-        {' · '}Unsuccessful executions get one automatic retry at the end. On a stopped job, Continue job runs what never started and Retry failed reruns failed attempts. Complete job stores the result as it is.
-      </Text>
+      {data.nextCursor && <Text type="supporting">Showing the first 200 executions.</Text>}
       {confirmAction && (() => {
         const dialogs = {
           cancel: {
@@ -276,6 +264,7 @@ export default function JobDetailPage({ jobId, navigate }: { jobId: string; navi
         return (
           <ConfirmDialog
             isOpen
+            isDestructive={confirmAction === 'cancel' || confirmAction === 'complete'}
             title={dialog.title}
             body={dialog.body}
             confirmLabel={dialog.confirmLabel}

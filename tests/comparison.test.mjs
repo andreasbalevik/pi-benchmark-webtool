@@ -91,11 +91,10 @@ test('comparison endpoints return one entry per job with both configurations', a
   assert.equal(comparison.json.configurations.length, 2);
   assert.ok(comparison.json.configurations.every((c) => c.successful === 2 && c.planned === 2));
   assert.equal(comparison.json.perProblem.length, 1);
-  assert.equal(comparison.json.comparison.level, 'benchmark');
-  assert.ok(['cfg-a', 'cfg-b', 'tie'].includes(
-    comparison.json.comparison.reason === 'tie' ? 'tie'
-      : comparison.json.configurations.find((c) => c.snapshotId === comparison.json.comparison.winnerSnapshotId)?.modelId === 'fake/model-a' ? 'cfg-a' : 'cfg-b',
-  ));
+  // Different models are not comparable even in a completed job.
+  assert.equal(comparison.json.comparison.level, 'observations');
+  assert.deepEqual(comparison.json.comparison.scores, {});
+  assert.equal(comparison.json.comparison.winnerSnapshotId, null);
 
   const jobs = await api('GET', '/api/results/jobs');
   assert.equal(jobs.status, 200);

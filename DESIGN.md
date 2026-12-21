@@ -109,6 +109,26 @@ Pi Benchmark is a dark, English-language workspace for repeated use. In Impeccab
 - Compact rows with aligned numbers and visible units.
 - Short conclusions backed by inspectable measurements.
 
+## Presentation Guideline — Minimal Text, Visual Results
+
+All surfaces follow this guideline. It overrides page-local habits.
+
+- **One verdict line first.** Every result opens with a single line: the winner and the
+  deciding margin, or why there is no winner. Nothing before it.
+- **Show results visually.** Position, tint, bars, badges and deltas carry the result.
+  The winner is distinct at a glance (trophy plus tint or outline); best values and
+  deciding losses are marked. Every visual encodes stored measurements — no decorative charts.
+- **Text stays minimal.** Labels are short. Add a line of text only where a number alone
+  would mislead. Methodology and definitions live in "How ranking works" or a disclosure,
+  never in paragraphs on result pages.
+- **Evidence on demand.** Tables first, then raw measurements, logs and history behind
+  disclosures or links. The basis (iterations, shared executions) is one short footer line.
+- **One pattern everywhere.** Verdict line, table, basis footer — on group, task-set,
+  difficulty, version, task and job results alike. One vocabulary: Passed, Usable,
+  Δ vs Plain Pi, W–D–L.
+- **Empty and error states: one line plus the next action.** Setup instructions belong
+  in the README and Help, not on result pages.
+
 ## Colors
 
 Use the Astryx neutral base extended by [benchmarkTheme](src/ui/theme.ts). Apply component props first, then semantic tokens. The palette above documents the theme for Impeccable. Keep palette changes in the shared theme.
@@ -118,7 +138,7 @@ Use the Astryx neutral base extended by [benchmarkTheme](src/ui/theme.ts). Apply
 - Mint marks a best value. Add a check or “Best” so the meaning survives without color. A trophy identifies the overall winner. Amber draws attention to limited coverage.
 - Use Astryx error states for failures. Keep error messages legible and actionable.
 
-**The Comparison Rule.** Highlight each metric independently. A configuration can win overall while another has the lowest median time.
+**The Comparison Rule.** In ranking tables highlight the deciding head-to-head value with a check or cross. Keep overall wins, draws and losses visible across the full field.
 
 ## Typography
 
@@ -139,9 +159,9 @@ Start with [App.tsx](src/ui/App.tsx), [shared components](src/ui/components.tsx)
 | Manage saved items | Title and create action → one row per item → secondary actions | [Configurations](src/ui/pages/ConfigurationsPage.tsx) |
 | Create or link | Name and essential fields → optional settings → save and cancel | [Configuration forms](src/ui/pages/ConfigurationForms.tsx) |
 | Generate tasks | Criteria → expected count → actual selection and gaps → save | [Task sets](src/ui/pages/TaskSetsPage.tsx) |
-| Start a run | Task set → group and members → iterations → execution count and cost warning → start | [Run setup](src/ui/pages/RunSetupPage.tsx) |
+| Start a run | One form with task set → group, model and members → iterations → execution count and cost warning → start | [Run setup](src/ui/pages/RunSetupPage.tsx) |
 
-Use Astryx stacks with spacing steps 1–2 for related values and 4–6 between sections. Keep forms narrow and allow comparisons to use the workspace width. Reuse the workspace padding from the shell.
+Use Astryx stacks with spacing steps 1–2 for related values and 4–6 between sections. Use SetupForm and FormPanel for setup pages. Allow comparisons to use the workspace width. Reuse the workspace padding from the shell.
 
 ### Responsive behavior
 
@@ -159,13 +179,17 @@ Use the container radius for panels, element radius for controls, inner radius f
 
 ### Conclusions and comparisons
 
-Lead with the winner, then the percentage, deciding metric and runner-up. For example, **Compact v2 won.** 16.7% lower rank sum than Plain Pi v1. Use [winningMargin](src/ui/winningMargin.ts) with second place as the baseline. When ranks tie, report the median time difference. Name a tie or insufficient evidence honestly. Keep iteration counts beside the comparison and leave normalization details out of the interface.
+In configuration and version tables, show the five criteria in decision order against Plain Pi. Keep raw measurements behind the disclosure. In individual job reports lead with the winner, deciding difference and runner-up. Use
+[winningMargin](src/ui/winningMargin.ts) for the direct comparison and
+show per-task differences from Plain Pi separately. Show shared trials,
+example passes, unknown checks and iteration counts. Say when no setup
+beats every opponent or the evidence is insufficient.
 
 Use one row per configuration in rankings. Show its selected version beside its name. Distinguish best measured, newest tested and widest coverage. Use the outlined winner column only in the individual result matrix. Put methodology behind “How ranking works” and raw evidence behind a disclosure or link.
 
 ### Actions, forms and states
 
-Reuse PageHeader, Breadcrumb, Button, NativeSelect and labelled Astryx inputs. Keep the main action visually distinct. Use compact ghost actions for editing and deleting, with accessible names and tooltips for icon-only controls. Confirm destructive actions. Use badges for counts.
+Reuse PageHeader, Breadcrumb, Button, NativeSelect and labelled Astryx inputs. Keep the main action visually distinct. Use compact ghost actions for editing and deleting, with accessible names and tooltips for icon-only controls. Confirm destructive actions in red. Use the primary action color for retries and comparison repairs. Use StatusText for full status labels and badges for counts. Keep run actions visible in wrapping rows on small screens.
 
 Keep reusable configuration definitions separate from group membership. Link existing entries through a dropdown. Preserve the group draft when creating a missing entry. Clear a generated preview when its criteria change. Show missing coverage before saving and let users expand the affected topics.
 
@@ -183,6 +207,8 @@ Use Loading while waiting, EmptyNotice with a useful next action for empty data 
 ### Don't
 
 - **Don't** add a separate card for each row, decorative charts or duplicate summary badges.
+- **Don't** put explanatory paragraphs on result surfaces. Move the text to "How ranking
+  works", a disclosure or the README.
 - **Don't** describe a rank difference as a speed improvement.
 - **Don't** hide failed runs, missing measurements or uncertainty behind a winning label.
 - **Don't** introduce page-specific palettes, typography or navigation conventions.

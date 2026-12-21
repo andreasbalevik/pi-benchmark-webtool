@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import assert from 'node:assert/strict';
 import { formatTaskText } from '../src/corpus.mjs';
-import { executionIdFor, summarizeExecutions, compareJob, partitionArchivedJobs, skillAndExtensionVersions, taskActivityStats, presetCoverage, skillVersionOrder, exclusionReason } from '../src/reports.mjs';
+import { executionIdFor, summarizeExecutions, compareJob, partitionArchivedJobs, skillAndExtensionVersions, taskActivityStats, presetCoverage, skillVersionOrder, exclusionReason, sha256, snapshotKeyOf } from '../src/reports.mjs';
 import { skillRootUsed } from '../src/pi-runner.mjs';
 import { parseExamples, stubEntry, verifySolution } from '../src/verify.mjs';
 import { inflateRawSync } from 'node:zlib';
 import { zipArchive, crc32 } from '../src/zip.mjs';
-import { dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, minimumBasisPlan, groupMinimumBasisPlan, versionSource, projectedComparison } from '../src/dashboard.mjs';
+import { planningJobs, remainingSlots, dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, minimumBasisPlan, groupMinimumBasisPlan, versionSource, projectedComparison } from '../src/dashboard.mjs';
 import { parseSkillUrl, relaxSkillInvocation, newerSources, parseGlobalInstructionsUrl } from '../src/server.mjs';
 
 test('formatter leetcode-task-text/v1 preserves text and sections exactly', () => {
@@ -220,7 +220,7 @@ test('reference sorts first in a group whose members predate it', () => {
 
 let cmpCounter = 0;
 function cmpExec(configSnapshotId, ordinal, { status = 'succeeded', durationMs = 1000, iteration = 1, attempt = 1, usage = undefined } = {}) {
-  const sha = ordinal === 1 ? 's1' : 's2';
+  const sha = 's' + ordinal;
   return {
     id: `cmp-exec-${cmpCounter++}`, jobId: 'job-1', taskOrdinal: ordinal, problemId: String(ordinal),
     configSnapshotId, iteration, attempt, status, durationMs,
@@ -238,12 +238,12 @@ function cmpJob(configDefs, executions) {
         { ordinal: 2, problemId: '2', title: 'Two', sha256: 's2' },
       ],
     },
-    configSnapshots: configDefs.map((c) => ({ snapshotId: c.id, name: c.name, provider: 'fake', modelId: c.modelId })),
+    configSnapshots: configDefs.map((c) => ({ snapshotId: c.id, conditionManifest: '{}', name: c.name, provider: 'fake', modelId: c.modelId })),
     executions,
   };
 }
 const cfgA = { id: 'cfg-a', name: 'A', modelId: 'fake/model-a' };
-const cfgB = { id: 'cfg-b', name: 'B', modelId: 'fake/model-b' };
+const cfgB = { id: 'cfg-b', name: 'B', modelId: 'fake/model-a' };
 
 test('compareJob numbers skill versions from the supplied global order', () => {
   const older = cmpJob([cfgA], [cmpExec('cfg-a', 1)]);
@@ -257,16 +257,18 @@ test('compareJob numbers skill versions from the supplied global order', () => {
   assert.equal(compareJob(newer).configurations[0].skillVersions[0].version, 1);
 });
 
-test('comparison: equal completion and range is decided by median duration', () => {
+test('comparison: repeated tasks with equal completion are decided by time', () => {
   const job = cmpJob([cfgA, cfgB], [
     cmpExec('cfg-a', 1, { durationMs: 1000 }), cmpExec('cfg-a', 2, { durationMs: 1000 }),
     cmpExec('cfg-b', 1, { durationMs: 3000 }), cmpExec('cfg-b', 2, { durationMs: 3000 }),
   ]);
+  job.executions.push(...job.executions.map(e => ({ ...e, id: e.id + '-2', iteration: 2 })));
   const result = compareJob(job);
-  assert.equal(result.comparison.winnerSnapshotId, 'cfg-a');
+  assert.equal(result.comparison.leaderSnapshotId, 'cfg-a');
+  assert.equal(result.comparison.winnerSnapshotId, null);
   assert.equal(result.comparison.reason, 'score');
   assert.equal(result.comparison.medianDiffPct, 66.7);
-  assert.equal(result.comparison.level, 'observations');
+  assert.equal(result.comparison.level, 'benchmark');
 });
 
 test('comparison: finished job normalizes slots where a configuration failed', () => {
@@ -276,12 +278,12 @@ test('comparison: finished job normalizes slots where a configuration failed', (
   ];
   const result = compareJob(cmpJob([cfgA, cfgB], executions));
   // Slot (task 2, iter 1) is removed for both configurations: equal basis,
-  // so the faster median decides instead of the raw completion edge.
+  // a single remaining measurement cannot establish a winner.
   assert.equal(result.normalization.applied, true);
   assert.deepEqual(result.normalization.droppedSlots.map((s) => [s.ordinal, s.iteration]), [[2, 1]]);
   assert.deepEqual(result.normalization.droppedExecutionIds, [executions[3].id]);
-  assert.equal(result.comparison.winnerSnapshotId, 'cfg-a');
-  assert.equal(result.comparison.reason, 'score');
+  assert.equal(result.comparison.winnerSnapshotId, null);
+  assert.equal(result.comparison.level, 'preview');
   assert.equal(result.comparison.successDiff, 0);
   const byId = Object.fromEntries(result.configurations.map((c) => [c.snapshotId, c]));
   assert.equal(byId['cfg-a'].successful, 1);
@@ -304,10 +306,8 @@ test('comparison: unfinished job is not normalized', () => {
   ]);
   const result = compareJob({ ...job, status: 'running' });
   assert.equal(result.normalization.applied, false);
-  // Completed counts carry no weight: cfg-a still wins on rank sum
-  // even though cfg-b completed more tasks.
-  assert.equal(result.comparison.winnerSnapshotId, 'cfg-a');
-  assert.equal(result.comparison.reason, 'score');
+  assert.equal(result.comparison.winnerSnapshotId, null);
+  assert.equal(result.comparison.level, 'observations');
 });
 
 test('comparison: fully successful job is not normalized', () => {
@@ -330,20 +330,18 @@ test('comparison: identical completion and median is a tie', () => {
   assert.equal(result.comparison.reason, 'tie');
 });
 
-test('comparison: rank sum across median, range and tokens beats the fastest median alone', () => {
-  const exec = (cfg, ordinal, durationMs, tokens) => cmpExec(cfg, ordinal, { durationMs, usage: { totalTokens: tokens } });
-  const cfgC = { id: 'cfg-c', name: 'C', modelId: 'fake/model-c' };
-  const job = cmpJob([cfgA, cfgB, cfgC], [
-    exec('cfg-a', 1, 100, 9000), exec('cfg-a', 2, 9000, 9000),
-    exec('cfg-b', 1, 5000, 1000), exec('cfg-b', 2, 6000, 1000),
-    exec('cfg-c', 1, 7000, 5000), exec('cfg-c', 2, 8000, 5000),
+test('comparison: a large time saving outweighs a tiny token and spread difference', () => {
+  const job = cmpJob([cfgA, cfgB], [
+    cmpExec('cfg-a', 1, { durationMs: 1000, usage: { totalTokens: 1001 } }),
+    cmpExec('cfg-a', 1, { iteration: 2, durationMs: 1002, usage: { totalTokens: 1001 } }),
+    cmpExec('cfg-b', 1, { durationMs: 10000, usage: { totalTokens: 1000 } }),
+    cmpExec('cfg-b', 1, { iteration: 2, durationMs: 10001, usage: { totalTokens: 1000 } }),
   ]);
   const result = compareJob(job);
-  // A has the best median (4550) but the widest range and most tokens.
-  // Rank sums (median + range + tokens): B 2+1+1=4, C 3+1+2=6, A 1+3+3=7.
-  assert.equal(result.comparison.winnerSnapshotId, 'cfg-b');
-  assert.equal(result.comparison.reason, 'score');
-  assert.deepEqual(result.comparison.scores, { 'cfg-a': 7, 'cfg-b': 4, 'cfg-c': 6 });
+  assert.equal(result.comparison.leaderSnapshotId, 'cfg-a');
+  assert.equal(result.comparison.winnerSnapshotId, null);
+  assert.equal(result.configurations[0].decision.metric, 'time');
+  assert.deepEqual(result.comparison.scores, { 'cfg-a': 0, 'cfg-b': 1 });
 });
 
 test('comparison: a single configuration has no winner', () => {
@@ -380,7 +378,7 @@ function comboJob(id, { refSnapshotId, otherSnapshotId, otherName, otherManifest
       items: [{ ordinal: 1, problemId: '1583', title: 'Paint House III', sha256: sha }],
     },
     configSnapshots: [
-      { snapshotId: refSnapshotId, presetId: 'preset-ref', name: 'Plain Pi (reference)', provider: 'fake', modelId: 'fake/m', conditionManifest: '{"ref":true}' },
+      { snapshotId: refSnapshotId, presetId: 'preset-ref', noExtensions: true, name: 'Plain Pi (reference)', provider: 'fake', modelId: 'fake/m', conditionManifest: '{"ref":true}' },
       { snapshotId: otherSnapshotId, presetId: `preset-${otherName}`, name: otherName, provider: 'fake', modelId: 'fake/m', conditionManifest: otherManifest },
     ],
     executions: [
@@ -581,9 +579,14 @@ test('skillAndExtensionVersions numbers versions by first appearance and keeps f
 function dashboardJob(id, version, duration, set = 'set-hard') {
   const job = comboJob(id, {
     refSnapshotId: id + '-ref', otherSnapshotId: id + '-variant',
-    otherName: 'Candidate', otherManifest: JSON.stringify({ version }),
+    otherName: 'Candidate', otherManifest: '{"candidate":true}',
     refDurationMs: 5000, otherDurationMs: duration,
   });
+  // Version identity follows skill content, so the fixture version rides
+  // in the candidate's skill file hash, not in the manifest.
+  job.configSnapshots[1].skills = [
+    { path: 'candidate/SKILL.md', sha256: `sha-v${version}`, content: `skill version ${version}` },
+  ];
   job.taskSetSnapshot.taskSetId = set;
   job.iterations = 2;
   job.plannedCount = 4;
@@ -604,15 +607,27 @@ test('Dashboard selects the faster older version on shared iterations and ranks 
   const [group] = dashboardResults(jobs, [dashboardGroup], 'group-a');
   assert.equal(group.taskSets.length, 2);
   assert.equal(group.overall.rows.length, 2);
+  // Versions are independent: the Candidate row ranks only the selected
+  // version (job a, two iterations), not pooled samples from every version.
   assert.equal(group.overall.iterations, 2);
-  assert.equal(group.overall.winnerId, 'preset-Candidate');
+  assert.equal(group.overall.leaderId, 'preset-Candidate');
+  assert.equal(group.overall.winnerId, null);
   const candidate = group.overall.rows.find(row => row.id === 'preset-Candidate');
   assert.equal(candidate.version, 1);
   assert.equal(candidate.name, 'Renamed');
   assert.equal(candidate.versions.rows.length, 2);
   assert.equal(candidate.versions.rows[1].duration.median, 7000);
+  const [older, newer] = candidate.versions.rows;
+  assert.equal(older.reference.timeDelta, -80);
+  assert.equal(newer.reference.timeDelta, 100 * 2000 / 7000);
+  assert.equal(older.reference.tasks, 1);
+  assert.deepEqual(older.record, { wins: 1, draws: 0, losses: 0 });
+  assert.deepEqual(newer.record, { wins: 0, draws: 0, losses: 1 });
   assert.equal(candidate.versions.rows[1].excluded, 2);
-  assert.deepEqual(group.overall.rows.find(row => row.id === 'preset-ref').executionIds, ['exec-a-ref', 'exec-a-ref-2']);
+  // Matched basis follows the selected version only: job c ran the
+  // unmatched set under the newer version, so its Plain Pi executions
+  // are not part of the overall comparison.
+  assert.deepEqual(group.overall.rows.find(row => row.id === 'preset-ref').executionIds, ['exec-a-ref', 'exec-a-ref-2', 'exec-b-ref', 'exec-b-ref-2']);
   assert.deepEqual(jobs, original);
 });
 
@@ -741,7 +756,8 @@ test('Task leaderboard pools preset versions across groups and names the best so
   assert.equal(task.report.rows.length, 3);
   assert.equal(task.report.rows[0].name, 'Candidate · Group A');
   assert.equal(task.report.rows[0].version, 1);
-  assert.equal(task.report.winnerId, task.report.rows[0].id);
+  assert.equal(task.report.leaderId, task.report.rows[0].id);
+  assert.equal(task.report.winnerId, null);
   assert.ok(task.report.rows[0].executionIds.length > 0);
   const scores = task.report.rows.map(r => r.score);
   assert.deepEqual(scores, [...scores].sort((x, y) => x - y));
@@ -752,7 +768,7 @@ test('Task leaderboard shows fastest first but no winner after one iteration', (
   const second = dashboardJob('b', 2, 7000);
   for (const job of [first, second]) job.executions = job.executions.filter(e => e.iteration === 1);
   const [task] = taskResults([first, second], []);
-  assert.equal(task.report.comparable, false);
+  assert.equal(task.report.comparable, true);
   assert.equal(task.report.winnerId, null);
   assert.equal(task.report.rows[0].duration.median, 1000);
 });
@@ -839,7 +855,7 @@ test('Dashboard shows the newest version beside the representative with shared-t
   assert.equal(disjointCandidate.newest.deltaPct, null);
 });
 
-test('Minimum basis picks the strongest task set and only iteration 1-2 gaps', () => {
+test('Minimum basis picks the strongest task set and five-round gaps', () => {
   const third = dashboardJob('c', 3, 500, 'unmatched');
   third.executions = third.executions.filter(e => e.iteration === 1);
   const jobs = [
@@ -851,19 +867,19 @@ test('Minimum basis picks the strongest task set and only iteration 1-2 gaps', (
   assert.equal(plan.primarySet.taskCount, 1);
   assert.equal(plan.newestVersion, 3);
   const byVersion = Object.fromEntries(plan.versions.map(v => [v.version, v]));
-  assert.equal(byVersion[1].coveragePct, 100);
-  assert.equal(byVersion[1].missingCount, 0);
+  assert.equal(byVersion[1].coveragePct, 0);
+  assert.equal(byVersion[1].missingCount, 3);
   assert.equal(byVersion[3].coveragePct, 0);
   assert.equal(byVersion[3].isNewest, true);
-  assert.deepEqual(byVersion[3].missing, [{ ordinal: 1, iteration: 1 }, { ordinal: 1, iteration: 2 }]);
+  assert.deepEqual(byVersion[3].missing, [1,2,3,4,5].map(iteration => ({ ordinal: 1, iteration })));
 
   const groupPlan = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a');
   assert.equal(groupPlan.primarySet.taskCount, 1);
   const byPreset = Object.fromEntries(groupPlan.presets.map(p => [p.presetId, p]));
-  assert.equal(byPreset['preset-ref'].coveragePct, 100);
+  assert.equal(byPreset['preset-ref'].coveragePct, 0);
   assert.equal(byPreset['preset-Candidate'].version, 3);
   assert.equal(byPreset['preset-Candidate'].coveragePct, 0);
-  assert.equal(byPreset['preset-Candidate'].missingCount, 2);
+  assert.equal(byPreset['preset-Candidate'].missingCount, 5);
 });
 
 test('Minimum basis gives an unmeasured group configuration the group basis', () => {
@@ -879,13 +895,13 @@ test('Minimum basis gives an unmeasured group configuration the group basis', ()
   assert.equal(plan.versions[0].versionId, null);
   assert.equal(plan.versions[0].unmeasured, true);
   assert.equal(plan.versions[0].coveragePct, 0);
-  assert.deepEqual(plan.versions[0].missing, [{ ordinal: 1, iteration: 1 }, { ordinal: 1, iteration: 2 }]);
+  assert.deepEqual(plan.versions[0].missing, [1,2,3,4,5].map(iteration => ({ ordinal: 1, iteration })));
 
   const groupPlan = groupMinimumBasisPlan(jobs, [group], 'group-a');
   const fresh = groupPlan.presets.find(p => p.presetId === 'preset-new');
   assert.equal(fresh.unmeasured, true);
   assert.equal(fresh.presetName, 'Newby');
-  assert.equal(fresh.missingCount, 2);
+  assert.equal(fresh.missingCount, 5);
 
   const source = versionSource(jobs, [group], 'group-a', 'preset-new', null, plan.primarySet.setKey);
   assert.equal(source.snapshot, null);
@@ -905,15 +921,15 @@ test('Minimum basis references queued jobs that cover the gaps', () => {
 
   const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate');
   const v2 = plan.versions.find(v => v.version === 2);
-  assert.equal(v2.missingCount, 1);
+  assert.equal(v2.missingCount, 4);
   assert.equal(v2.pendingCount, 1);
   assert.deepEqual(v2.pendingJobIds, ['p']);
   const v1 = plan.versions.find(v => v.version === 1);
-  assert.equal(v1.missingCount, 0);
+  assert.equal(v1.missingCount, 3);
   assert.equal(v1.pendingCount, 0);
   // A pending job for v2 must not count toward v3's gap on the same slot.
   const v3 = plan.versions.find(v => v.version === 3);
-  assert.equal(v3.missingCount, 1);
+  assert.equal(v3.missingCount, 4);
   assert.equal(v3.pendingCount, 0);
   assert.deepEqual(v3.pendingJobIds, []);
 
@@ -924,27 +940,100 @@ test('Minimum basis references queued jobs that cover the gaps', () => {
   assert.deepEqual(candidate.pendingJobIds, []);
 });
 
-test('A different model starts a new version for the same configuration', () => {
+test('A different model does not start a new version for the same skill content', () => {
   const first = dashboardJob('a', 1, 1000);
   const otherModel = dashboardJob('b', 1, 2000);
   otherModel.configSnapshots[1].modelId = 'fake/other';
+  otherModel.configSnapshots[1].provider = 'fake';
   const jobs = [first, otherModel];
 
   const [group] = dashboardResults(jobs, [dashboardGroup], 'group-a');
   const candidate = group.overall.rows.find(r => r.id === 'preset-Candidate');
-  assert.equal(candidate.versions.rows.length, 2);
+  assert.equal(candidate.versions.rows.length, 1);
   assert.equal(candidate.version, 1);
-  assert.equal(candidate.newest.version, 2);
-  assert.equal(candidate.newest.modelId, 'fake/other');
+  // Samples pool across models within the one skill version.
+  assert.equal(candidate.versions.rows[0].duration.median, 1500);
 
   const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate');
-  assert.equal(plan.newestVersion, 2);
-  const newest = plan.versions.find(v => v.isNewest);
-  assert.equal(newest.modelId, 'fake/other');
-  assert.equal(newest.coveragePct, 100);
-  assert.deepEqual(newest.missing, []);
-  const firstVersion = plan.versions.find(v => v.version === 1);
-  assert.equal(firstVersion.modelId, 'fake/m');
+  assert.equal(plan.newestVersion, 1);
+  assert.equal(plan.versions.length, 1);
+  assert.equal(plan.versions[0].coveragePct, 0);
+  assert.deepEqual(plan.versions[0].missing, [{ ordinal: 1, iteration: 5 }]);
+});
+
+test('Dashboard model labels come from measured snapshots, not the group model', () => {
+  const other = dashboardJob('x', 1, 1000);
+  other.configSnapshots.forEach(c => { c.modelId = 'fake/other-model'; });
+  const [group] = dashboardResults([other], [dashboardGroup], 'group-a');
+  assert.equal(group.modelId, 'fake/other-model');
+  assert.deepEqual(group.taskSets[0].modelIds, ['fake/other-model']);
+});
+
+test('Group minimum basis can be forced to one task set', () => {
+  const jobs = [
+    dashboardJob('a', 1, 1000, 'unmatched'),
+    dashboardJob('b', 2, 2000),
+    dashboardJob('c', 3, 3000),
+  ];
+  const unmatchedKey = sha256(snapshotKeyOf(jobs[0].taskSetSnapshot));
+  const forced = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a', unmatchedKey);
+  assert.equal(forced.primarySet.setKey, unmatchedKey);
+  assert.equal(forced.primarySet.taskCount, 1);
+  const byPreset = Object.fromEntries(forced.presets.map(p => [p.presetId, p]));
+  assert.equal(byPreset['preset-ref'].coveragePct, 0);
+  assert.equal(byPreset['preset-Candidate'].version, 3);
+  assert.equal(byPreset['preset-Candidate'].provider, 'fake');
+  assert.equal(byPreset['preset-Candidate'].modelId, 'fake/m');
+  assert.equal(byPreset['preset-Candidate'].coveragePct, 0);
+  assert.equal(byPreset['preset-Candidate'].missingCount, 5);
+
+  const unknown = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'no-such-set');
+  assert.equal(unknown.primarySet, null);
+});
+
+test('Preset version numbers are canonical across scoped pools', () => {
+  const second = dashboardJob('b', 2, 2000);
+  second.executions = second.executions.filter(e => e.iteration === 1);
+  const jobs = [
+    dashboardJob('a', 1, 1000, 'unmatched'),
+    second,
+    dashboardJob('c', 3, 3000),
+  ];
+  const running = dashboardJob('r', 3, 3000);
+  running.status = 'running';
+  const all = [...jobs, running];
+
+  const [group] = dashboardResults(all, [dashboardGroup], 'group-a');
+  const candidate = group.overall.rows.find(r => r.id === 'preset-Candidate');
+  assert.deepEqual(candidate.versions.rows.map(r => r.version).sort(), [1, 2, 3]);
+
+  // The projection pools only the running job's task set, where version 1
+  // never ran. Numbering inside that pool would label version 3 as v2.
+  const projection = projectedComparison(all, [dashboardGroup], 'group-a', 'r');
+  const row = projection.rows.find(r => r.preset === 'preset-Candidate' && r.provisional);
+  assert.equal(row.version, 3);
+  assert.equal(row.version, candidate.versions.rows.find(r => r.version === 3).version);
+});
+
+test('A version measured under two models carries both models', () => {
+  const first = dashboardJob('a', 1, 1000);
+  const otherModel = dashboardJob('b', 1, 2000);
+  otherModel.configSnapshots[1].modelId = 'fake/other';
+  const [group] = dashboardResults([first, otherModel], [dashboardGroup], 'group-a');
+  const candidate = group.overall.rows.find(r => r.id === 'preset-Candidate');
+  assert.deepEqual(candidate.models.map(m => m.modelId).sort(), ['fake/m', 'fake/other']);
+});
+
+test('Dashboard newest sub-row shows a running setup version as provisional', () => {
+  const finished = [dashboardJob('a', 1, 1000), dashboardJob('b', 2, 2000)];
+  const running = dashboardJob('r', 3, 3000);
+  running.status = 'running';
+  const [group] = dashboardResults([...finished, running], [dashboardGroup], 'group-a');
+  const candidate = group.overall.rows.find(r => r.id === 'preset-Candidate');
+  assert.deepEqual(candidate.versions.rows.map(r => r.version), [1, 2]);
+  assert.equal(candidate.newest.version, 3);
+  assert.equal(candidate.newest.provisional, true);
+  assert.equal(candidate.newest.duration.median, null);
 });
 
 test('newerSources flags sources whose current commit moved', () => {
@@ -960,6 +1049,9 @@ test('skillRootUsed detects SKILL.md loads but not directory listings', () => {
   assert.deepEqual(skillRootUsed(rec('read', { path: '/ws/.bench/skills/ponytail/SKILL.md' }), roots), ['ponytail']);
   assert.deepEqual(skillRootUsed(rec('bash', { command: 'cat .bench/skills/ponytail/SKILL.md' }), roots), ['ponytail']);
   assert.deepEqual(skillRootUsed(rec('bash', { command: 'ls .bench/skills/ponytail' }), roots), []);
+  assert.deepEqual(skillRootUsed(rec('read', { path: '/wrong/.bench/skills/ponytail/SKILL.md' }), roots), []);
+  assert.deepEqual(skillRootUsed(rec('write', { path: '.bench/skills/ponytail/SKILL.md' }), roots), []);
+  assert.deepEqual(skillRootUsed(rec('bash', { command: 'echo .bench/skills/ponytail/SKILL.md' }), roots), []);
   assert.deepEqual(skillRootUsed(rec('read', { path: '/ws/solution.py' }), roots), []);
   assert.deepEqual(skillRootUsed({ type: 'tool_execution_end', toolName: 'read', args: { path: '/ws/.bench/skills/ponytail/SKILL.md' } }, roots), []);
 });
@@ -1040,7 +1132,12 @@ test('Projected comparison ranks the running job against finished results', () =
   const solid = projection.rows.filter(r => !r.provisional);
   assert.equal(solid.length, 1);
   assert.equal(solid[0].version, 1);
+  assert.equal(projection.comparable, true);
+  assert.equal(projection.leaderId, solid[0].id);
   assert.equal(projection.winnerId, null);
+  assert.equal(solid[0].place, 1);
+  assert.equal(candidateProv.place, 3);
+  assert.equal(projection.rows.find(row => row.isReference).place, 2);
 });
 
 test('Group equalization plan brings a newest version up to the representatives basis', () => {
@@ -1075,7 +1172,8 @@ test('Dashboard groups results by task difficulty across task sets', () => {
   assert.deepEqual(group.difficulties.map(d => d.taskCount), [1, 1]);
   for (const d of group.difficulties) {
     assert.equal(d.report.rows.length, 2);
-    assert.equal(d.report.winnerId, 'preset-Candidate');
+    assert.equal(d.report.leaderId, 'preset-Candidate');
+    assert.equal(d.report.winnerId, null);
     assert.equal(d.report.comparable, true);
   }
 
@@ -1098,6 +1196,8 @@ test('Dashboard withholds wins for disjoint inputs, incomplete attempts and sing
   assert.equal(versions.matched, 0);
   assert.equal(versions.rows[1].exclusions.incomplete, 1);
   assert.equal(group.overall.rows.find(row => row.id === 'preset-ref').exclusions.timed_out, 1);
+  // Independent versions: the shared matched basis is the selected
+  // version's single eligible iteration, not pooled distinct iterations.
   assert.equal(group.overall.iterations, 1);
 });
 
@@ -1131,4 +1231,365 @@ test('Git commit dates distinguish newest tested from last run and from best', (
   assert.equal(best.revisions[0].recency, 'Older');
   assert.equal(best.versions.rows[1].revisions[0].recency, 'Newest tested');
   assert.deepEqual(jobs, original);
+});
+
+test('Job and dashboard agree on large time savings with partial token data', () => {
+  const job = dashboardJob('paired', 1, 500);
+  for (const e of job.executions) e.usage = { totalTokens: e.configSnapshotId.endsWith('ref') ? 100 : 101 };
+  delete job.executions[1].usage;
+  const result = compareJob(job);
+  const [group] = dashboardResults([job], [dashboardGroup]);
+  const candidate = group.overall.rows[0];
+  assert.equal(result.comparison.leaderSnapshotId, job.configSnapshots[1].snapshotId);
+  assert.equal(result.comparison.winnerSnapshotId, null);
+  assert.equal(group.overall.leaderId, 'preset-Candidate');
+  assert.equal(group.overall.winnerId, null);
+  assert.equal(candidate.reference.timePct, -90);
+  assert.equal(candidate.reference.tokensPct, null);
+  assert.equal(candidate.reference.tokenDelta, null);
+  assert.deepEqual(candidate.reference, result.configurations[1].reference);
+});
+
+test('Failed attempts count against a faster setup on shared trials', () => {
+  const job = dashboardJob('fail', 1, 500);
+  job.executions.push(...job.executions.slice(0, 2).map((e, i) => ({
+    ...e, iteration: 3, id: e.id + '-3', status: i ? 'timed_out' : 'succeeded',
+  })));
+  assert.equal(compareJob(job).comparison.leaderSnapshotId, job.configSnapshots[0].snapshotId);
+  assert.equal(compareJob(job).comparison.winnerSnapshotId, null);
+  const [group] = dashboardResults([job], [dashboardGroup]);
+  assert.equal(group.overall.leaderId, 'preset-ref');
+  assert.equal(group.overall.winnerId, null);
+  assert.equal(group.overall.rows[1].evidence.trials, 3);
+});
+
+test('Small differences tie and an unmeasured projection has no places', () => {
+  const job = dashboardJob('close', 1, 4990);
+  assert.equal(compareJob(job).comparison.winnerSnapshotId, null);
+  assert.deepEqual(compareJob(job).configurations[0].record, { wins: 0, draws: 1, losses: 0 });
+  job.status = 'running';
+  job.executions = job.executions.filter(e => e.configSnapshotId.endsWith('ref'));
+  const projection = projectedComparison([job], [dashboardGroup], 'group-a', job.id);
+  assert.ok(projection.rows.every(row => row.place == null && row.score == null));
+});
+
+test('Unverified submissions neither lose on quality nor win on speed', () => {
+  const job = dashboardJob('checks', 1, 500);
+  for (const e of job.executions) {
+    e.qualityStats = { verification: { status: e.configSnapshotId.endsWith('ref') ? 'passed' : 'unverifiable' } };
+  }
+  const [group] = dashboardResults([job], [dashboardGroup]);
+  assert.equal(group.overall.winnerId, null);
+  assert.equal(group.overall.rows[0].score, group.overall.rows[1].score);
+  assert.equal(group.overall.rows[1].evidence.passRate, null);
+  assert.equal(group.overall.rows[1].evidence.passed, 0);
+  assert.equal(group.overall.rows[1].evidence.usable, 2);
+});
+
+test('Each task counts once and a cycle of head-to-head wins has no winner', () => {
+  const times = [[100, 300, 200], [200, 100, 300], [300, 200, 100]];
+  const configs = [cfgA, cfgB, { id: 'cfg-c', name: 'C', modelId: 'fake/model-a' }];
+  const job = cmpJob(configs, []);
+  job.taskSetSnapshot.items.push({ ordinal: 3, problemId: '3', sha256: 's3' });
+  for (const [i, cfg] of configs.entries()) {
+    for (const [j, durationMs] of times[i].entries()) {
+      for (let iteration = 1; iteration <= (j ? 2 : 10); iteration++) {
+        job.executions.push({ ...cmpExec(cfg.id, j + 1, { iteration, durationMs }), inputSha256: 's' + (j + 1) });
+      }
+    }
+  }
+  const result = compareJob(job);
+  assert.equal(result.comparison.winnerSnapshotId, null);
+  assert.deepEqual(Object.values(result.comparison.scores), [1, 1, 1]);
+  assert.equal(result.configurations[0].evidence.spread, 0);
+});
+
+test('Pooled rankings never pick a winner across models', () => {
+  const job = dashboardJob('models', 1, 500);
+  job.configSnapshots[1].modelId = 'other';
+  const [group] = dashboardResults([job], [dashboardGroup]);
+  assert.equal(group.overall.mixedModels, true);
+  assert.equal(group.overall.winnerId, null);
+  assert.ok(group.overall.rows.every(row => row.score == null));
+});
+
+test('The winner explains each opponent even when its overall median is slower', () => {
+  const configs = [cfgA, cfgB, { id: 'cfg-c', name: 'C', modelId: 'fake/model-a' }];
+  const job = cmpJob(configs, []);
+  job.taskSetSnapshot.items.push({ ordinal: 3, problemId: '3', sha256: 's3' });
+  const durations = [[100, 200, 300], [110, 120, 310], [100, 200, 300]];
+  for (const [i, cfg] of configs.entries()) {
+    for (const [j, durationMs] of durations[i].entries()) {
+      for (const iteration of [1, 2]) {
+        job.executions.push({ ...cmpExec(cfg.id, j + 1, { iteration, durationMs, usage: { totalTokens: i === 2 ? 200 : 100 } }),
+          inputSha256: 's' + (j + 1) });
+      }
+    }
+  }
+  const { configurations: [a, b], comparison } = compareJob(job);
+  assert.equal(comparison.leaderSnapshotId, 'cfg-a');
+  assert.equal(comparison.winnerSnapshotId, null);
+  assert.ok(a.duration.median > b.duration.median);
+  assert.equal(a.matchups['cfg-b'].metric, 'time');
+  assert.equal(a.matchups['cfg-b'].faster, 2);
+  assert.equal(a.matchups['cfg-c'].metric, 'tokens');
+  assert.equal(a.matchups['cfg-c'].advantage, 50);
+  assert.equal(a.matchups['cfg-c'].tokenDelta, -50);
+  assert.equal(b.matchups['cfg-a'].timeDelta, a.matchups['cfg-b'].advantage);
+  assert.deepEqual(a.record, { wins: 2, draws: 0, losses: 0 });
+  assert.deepEqual(b.record, { wins: 0, draws: 0, losses: 2 });
+});
+
+test('Version deltas use Plain Pi even for a single version and never substitute a competitor', () => {
+  const job = dashboardJob('one', 1, 2500);
+  const versionRows = jobs => dashboardResults(jobs, [dashboardGroup], 'group-a')[0].overall.rows
+    .find(row => row.id === 'preset-Candidate').versions.rows;
+  const [only] = versionRows([job]);
+  assert.equal(only.reference.timeDelta, -50);
+  assert.equal(only.record, undefined);
+
+  const second = dashboardJob('two', 2, 4000);
+  for (const run of [job, second]) run.configSnapshots[0].noExtensions = false;
+  const rows = versionRows([job, second]);
+  assert.ok(rows.every(row => row.record && !row.reference));
+});
+
+test('A live candidate ranks against the same Plain Pi and model as the finished group', () => {
+  const baseline = dashboardJob('baseline', 1, 9000);
+  const other = dashboardJob('other', 1, 500);
+  for (const job of [baseline, other]) {
+    job.configSnapshots = job.configSnapshots.slice(0, 1);
+    job.executions = job.executions.filter(e => e.configSnapshotId.endsWith('ref'));
+  }
+  other.configSnapshots[0].modelId = 'another-model';
+  const job = dashboardJob('live', 1, 2500);
+  job.configSnapshots = job.configSnapshots.slice(1);
+  job.executions = job.executions.filter(e => e.configSnapshotId.endsWith('variant'));
+  const [group] = dashboardResults([baseline, job], [dashboardGroup], 'group-a');
+  job.status = 'running';
+  const preview = projectedComparison([other, baseline, job], [dashboardGroup], 'group-a', job.id);
+  const [candidate, plain] = preview.rows;
+  assert.equal(plain.isReference, true);
+  assert.equal(plain.modelId, 'fake/m');
+  assert.ok(!plain.provisional);
+  assert.equal(candidate.provisional, true);
+  assert.equal(candidate.reference.timeDelta, -50);
+  assert.equal(preview.leaderId, candidate.id);
+  assert.equal(preview.winnerId, null);
+  assert.deepEqual(preview.rows.map(r => [r.preset, r.score, r.record]), group.overall.rows.map(r => [r.preset, r.score, r.record]));
+});
+
+test('Unmeasured live rows have no place and do not suppress measured standings', () => {
+  const active = dashboardJob('active', 1, 2000);
+  active.status = 'running';
+  active.configSnapshots.push({ ...active.configSnapshots[1], snapshotId: 'pending', presetId: 'pending', name: 'Pending' });
+  const preview = projectedComparison([active], [dashboardGroup], 'group-a', active.id);
+  assert.equal(preview.rows[0].place, 1);
+  assert.equal(preview.rows[1].place, 2);
+  assert.equal(preview.rows[2].place, undefined);
+  assert.equal(preview.rows[2].provisional, true);
+});
+
+test('A single pass previews places across shared tasks without claiming a benchmark winner', () => {
+  const job = dashboardJob('pass', 1, 2500);
+  job.status = 'running';
+  job.iterations = 1;
+  job.executions = job.executions.filter(e => e.iteration === 1);
+  const preview = () => projectedComparison([job], [dashboardGroup], dashboardGroup.id, job.id);
+  assert.equal(preview().matched, 1);
+  assert.deepEqual(preview().rows.map(r => r.place), [1, 2]);
+  const addTask = (ordinal, fail) => {
+    job.taskSetSnapshot.items.push({ ordinal, problemId: String(ordinal), sha256: 's' + ordinal });
+    job.executions.push(...job.executions.slice(0, 2).map((e, i) => ({
+      ...e, id: e.id + '-' + ordinal, taskOrdinal: ordinal, inputSha256: 's' + ordinal,
+      status: fail && i ? 'timed_out' : 'succeeded',
+    })));
+  };
+  addTask(2, false);
+  const report = preview();
+  assert.equal(report.observationsOnly, true);
+  assert.equal(report.iterations, 1);
+  assert.equal(report.matched, 2);
+  assert.equal(report.winnerId, null);
+  assert.equal(report.rows[0].place, 1);
+  assert.equal(report.rows[0].reference.timeDelta, -50);
+  assert.equal(report.rows[0].evidence.spread, null);
+  assert.equal(report.rows[1].place, 2);
+
+  addTask(3, true);
+  const updated = preview();
+  assert.equal(updated.rows[0].isReference, true);
+  assert.equal(updated.rows[1].reference.metric, 'usable');
+  assert.equal(updated.rows[1].evidence.trials, 3);
+  assert.equal(updated.rows[1].evidence.usable, 2);
+  job.status = 'partly_completed';
+  const final = dashboardResults([job], [dashboardGroup])[0].overall;
+  assert.equal(final.comparable, true);
+  assert.equal(final.winnerId, null);
+  assert.deepEqual(final.rows.map(r => r.score), updated.rows.map(r => r.score));
+  assert.equal(compareJob(job).comparison.level, 'preview');
+});
+
+test('Repeating one task does not erase the other fourteen or buy extra votes', () => {
+  const job = cmpJob([cfgA, cfgB], []);
+  job.taskSetSnapshot.items = Array.from({ length: 15 }, (_, i) => ({ ordinal: i+1, sha256: 's'+(i+1) }));
+  for (const {ordinal} of job.taskSetSnapshot.items) {
+    job.executions.push(cmpExec(cfgA.id, ordinal, { durationMs: 100 }),
+      cmpExec(cfgB.id, ordinal, { durationMs: ordinal === 1 ? 120 : 80 }));
+  }
+  for (const n of [0, 1, 2]) {
+    if (n) job.executions.push({ ...job.executions[n-1], iteration: 2, id: 'repeat'+n });
+    const report = compareJob(job);
+    assert.equal(report.comparison.level, 'preview');
+    assert.equal(report.comparison.scores[cfgB.id], 0);
+    assert.equal(report.configurations[0].evidence.tasks, 15);
+    assert.equal(report.configurations[0].evidence.singles, n ? 14 : 15);
+    assert.equal(report.configurations[1].evidence.trials, n === 2 ? 16 : 15);
+  }
+});
+
+test('Equalization fills two missing rounds and an entirely absent set within the same model', () => {
+  const job = dashboardJob('a', 1, 4000);
+  job.executions = job.executions.filter(e => e.iteration === 1 || e.configSnapshotId === 'a-ref');
+  job.executions.push({ ...job.executions[0], iteration: 3, id: 'third' });
+  const extra = dashboardJob('b', 1, 4000, 'other');
+  extra.configSnapshots.pop();
+  extra.executions = extra.executions.filter(e => e.configSnapshotId === 'b-ref');
+  const jobs = [job, extra];
+  const [group] = dashboardResults(jobs, [dashboardGroup], 'group-a');
+  for (const set of group.taskSets) {
+    const plan = minimumBasisPlan(jobs, [dashboardGroup], 'group-a', 'preset-Candidate', set.key, set.scopes[0].id);
+    assert.deepEqual(plan.versions[0].missing.map(m => m.iteration), set.id === 'other' ? [1,2,3,4,5] : [2,3,4,5]);
+  }
+});
+
+test('Only supplied examples count and a missing submission fails the delivery contract', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pi-delivery-'));
+  const problem = { problem_id: '1', examples: [{ example_text: 'Input: nums = [2,7,11,15], target = 9\nOutput: [0,1]' }],
+    code_snippets: { python3: 'class Solution:\n    def twoSum(self, nums, target): pass' } };
+  const verify = () => verifySolution({ workspaceDir: dir, problem, requireFile: true });
+  assert.equal((await verify()).status, 'failed');
+  writeFileSync(path.join(dir, 'solution.py'), 'class Solution:\n    def twoSum(self, nums, target): return [0,1]\n');
+  const result = await verify();
+  assert.equal(result.status, 'passed');
+  assert.equal(result.total, 1);
+});
+
+test('A legend is not a test, but malformed input must prevent a pass', async () => {
+  const workspaceDir = mkdtempSync(path.join(os.tmpdir(), 'pi-legend-'));
+  writeFileSync(path.join(workspaceDir, 'solution.py'), 'class Solution:\n    def decode(self, s): return 9\n');
+  const problem = { code_snippets: { python3: 'class Solution:\n    def decode(self, s): pass' },
+    examples: [{ example_text: 'A -> 1' }, { example_text: 'Input: s = "*"\nOutput: 9' }] };
+  assert.equal((await verifySolution({workspaceDir, problem})).status, 'passed');
+  problem.examples.push({ example_text: 'Input: s = ???\nOutput: 9' });
+  assert.equal((await verifySolution({workspaceDir, problem})).status, 'unverifiable');
+});
+
+test('An unchecked task cannot dilute a pass rate or decide speed', () => {
+  const job = cmpJob([cfgA, cfgB], []);
+  for (const config of [cfgA, cfgB]) {
+    for (const ordinal of [1, 2]) {
+      const durationMs = ordinal === 1 ? (config === cfgA ? 90 : 100) : (config === cfgA ? 9000 : 1);
+      job.executions.push({ ...cmpExec(config.id, ordinal, { durationMs }),
+        qualityStats: { verification: { status: ordinal === 1 ? 'passed' : 'unverifiable' } } });
+    }
+  }
+  const result = compareJob(job);
+  assert.equal(result.comparison.scores[cfgA.id], 0);
+  assert.equal(result.comparison.winnerSnapshotId, null);
+  assert.equal(result.configurations[0].evidence.passRate, 1);
+  assert.equal(result.configurations[0].evidence.unverified, 1);
+  assert.equal(result.configurations[0].evidence.verifiedTasks, 1);
+});
+
+test('No timing needed to rank a correct submission above a failed submission', () => {
+  const job = cmpJob([cfgA, cfgB], [
+    { ...cmpExec(cfgA.id, 1, { durationMs: 2 }), qualityStats: { verification: { status: 'failed' } } },
+    { ...cmpExec(cfgB.id, 1), qualityStats: { verification: { status: 'passed' } } },
+  ]);
+  const result = compareJob(job);
+  assert.equal(result.comparison.scores[cfgB.id], 0);
+  assert.equal(result.configurations[0].evidence.incorrect, 1);
+  assert.equal(result.configurations[0].matchups[cfgB.id].timeDelta, null);
+});
+
+test('job report and ranking charge the same retry tokens and omit unknown totals', () => {
+  const prior = { ...cmpExec('cfg-a', 1, { status: 'failed', usage: { totalTokens: 75 } }),
+    usageCorrection: { usageComplete: true } };
+  const job = cmpJob([cfgA, cfgB], [
+    prior,
+    cmpExec('cfg-a', 1, { attempt: 2, usage: { totalTokens: 25 } }),
+    cmpExec('cfg-b', 1, { durationMs: 2000, usage: { totalTokens: 90 } }),
+  ]);
+  const [row] = compareJob(job).configurations;
+  assert.equal(row.usage.total, 100);
+  assert.equal(row.evidence.medianTokens, 100);
+  assert.deepEqual(row.usageCorrections, { recalculated: 1, incomplete: 0 });
+  prior.usage = null;
+  prior.usageCorrection.usageComplete = false;
+  const [partial] = compareJob(job).configurations;
+  assert.equal(partial.usage, null);
+  assert.equal(partial.evidence.medianTokens, null);
+  assert.deepEqual(partial.usageCorrections, { recalculated: 0, incomplete: 1 });
+});
+
+test('trophy needs verified repeats, practical margin and consistent independent task signs', () => {
+  function measure(rounds, times, verified = true) {
+    const job = cmpJob([cfgA, cfgB], []);
+    job.taskSetSnapshot.items = times.map((time, i) => {
+      const ordinal = i + 1;
+      for (let iteration = 1; iteration <= rounds; iteration++) for (const c of [cfgA, cfgB]) {
+        const e = cmpExec(c.id, ordinal, { iteration, durationMs: c === cfgA ? time : 1000 });
+        if (verified) e.qualityStats = { verification: { status: 'passed' } };
+        job.executions.push(e);
+      }
+      return { ordinal, problemId: String(ordinal), sha256: 's'+ordinal };
+    });
+    return compareJob(job).comparison;
+  }
+  const strong = Array(6).fill(900);
+  const result = measure(5, strong);
+  assert.equal(result.winnerSnapshotId, 'cfg-a');
+  assert.ok(Math.abs(result.award.p - 0.03125) < 1e-9);
+  for (const weak of [measure(4,strong), measure(5,Array(6).fill(901)),
+    measure(5,[...strong,1100]), measure(20,[500]), measure(5,strong,false)]) {
+    assert.equal(weak.leaderSnapshotId, 'cfg-a');
+    assert.equal(weak.winnerSnapshotId, null);
+  }
+});
+
+test('Equalizer counts repeated local iteration numbers across jobs without adding a sixth run', () => {
+  const jobs = ['a','b','c'].map(id => dashboardJob(id, 1, 1000));
+  jobs[2].executions = jobs[2].executions.filter(e => e.iteration === 1);
+  const plan = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a');
+  assert.ok(plan.presets.length >= 2);
+  assert.ok(plan.presets.every(p => p.missingCount === 0));
+});
+
+test('old schedules supply templates without filling an equal-budget gap twice', () => {
+  const old = dashboardJob('old', 1, 1000);
+  const current = dashboardJob('current', 1, 1000);
+  for (const c of old.configSnapshots) c.runner = 'host-pi-rpc';
+  for (const c of current.configSnapshots) {
+    c.runner = 'host-pi-rpc';
+    c.limits = { schedule: 'rotate-v1' };
+  }
+  const jobs = planningJobs([old, current], () => ({ schedule: 'rotate-v1' }));
+  const plan = groupMinimumBasisPlan(jobs, [dashboardGroup], 'group-a');
+  assert.equal(plan.primarySet.equalBudgetsOnly, true);
+  assert.deepEqual(plan.presets.map(p => p.missingCount), [3,3]);
+  assert.equal(old.configSnapshots[0].limits, undefined);
+  const outstanding = remainingSlots(plan.presets[0].missing, new Set(['1|a|1','1|b|1']));
+  assert.deepEqual(outstanding, [{ ordinal: 1, iteration: 5 }]);
+});
+
+test('equalisation retains older coverage even when the one-round version is fastest', () => {
+  const old = dashboardJob('a', 1, 9000);
+  const fast = dashboardJob('b', 2, 100);
+  old.executions = old.executions.filter(e => e.configSnapshotId === 'a-variant');
+  fast.executions = fast.executions.filter(e => e.iteration === 1 && e.configSnapshotId === 'b-variant');
+  const gaps = () => groupEqualizationPlan([old, fast], [dashboardGroup], 'group-a').entries;
+  assert.deepEqual(gaps().map(e => e.missingCount), [1]);
+  old.configSnapshots[1].modelId = 'different';
+  assert.deepEqual(gaps(), []);
 });

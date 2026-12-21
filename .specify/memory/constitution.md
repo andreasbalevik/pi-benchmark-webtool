@@ -106,6 +106,8 @@ data collection, no external telemetry.
 It is a thin view over persisted run data — every displayed number MUST trace to stored records,
 with no recomputation that cannot be reproduced. Choose the smallest stack that satisfies these
 principles; add no dependency, service or abstraction without a named requirement it satisfies.
+Presentation MUST follow the Presentation Guideline in DESIGN.md: minimal text, visual results
+first, evidence on demand.
 
 Rationale: the tool exists to compare agents, not to be a product. Surface area spent on the UI is
 surface area not spent on measurement correctness.

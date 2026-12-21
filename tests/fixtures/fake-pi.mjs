@@ -20,6 +20,9 @@ const models = [
 
 const send = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 let pendingTimer = null;
+let scriptedTask = null;
+let step = 0;
+
 
 function completePrompt(message, aborted, fail = false) {
   const userMessage = { role: 'user', content: [{ type: 'text', text: message }], timestamp: Date.now() };
@@ -30,8 +33,8 @@ function completePrompt(message, aborted, fail = false) {
       : { role: 'assistant', content: [{ type: 'text', text: 'fake solution\n' }], stopReason: 'stop', usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 13, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
   if (!aborted) {
     try { writeFileSync(path.join(process.cwd(), 'solution.txt'), 'fake solution file\n'); } catch { /* ignore */ }
-    if (process.env.FAKE_PI_SOLUTION === 'correct' || process.env.FAKE_PI_SOLUTION === 'wrong') {
-      const body = process.env.FAKE_PI_SOLUTION === 'correct'
+    if (process.env.FAKE_PI_SOLUTION !== 'missing') {
+      const body = process.env.FAKE_PI_SOLUTION !== 'wrong'
         ? 'class Solution:\n    def solve(self, nums, target):\n        seen = {}\n        for i, v in enumerate(nums):\n            if target - v in seen:\n                return [seen[target - v], i]\n            seen[v] = i\n        return []\n'
         : 'class Solution:\n    def solve(self, nums, target):\n        return []\n';
       try { writeFileSync(path.join(process.cwd(), 'solution.py'), body); } catch { /* ignore */ }
@@ -45,11 +48,13 @@ function completePrompt(message, aborted, fail = false) {
   send({ type: 'message_update', usage: assistantMessage.usage, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: assistantMessage.content[0]?.text ?? '' } });
   send({ type: 'message_end', message: assistantMessage });
   send({ type: 'turn_end', message: assistantMessage, toolResults: [] });
-  if (!aborted && !fail && process.env.FAKE_PI_READ_SKILL === '1') {
+  if (!aborted && !fail && ['1', 'error', 'unfinished'].includes(process.env.FAKE_PI_READ_SKILL)) {
     const skillArg = args.includes('--skill') ? args[args.indexOf('--skill') + 1] : null;
     if (skillArg) {
       send({ type: 'tool_execution_start', toolCallId: 'skill-read', toolName: 'read', args: { path: skillArg + '/SKILL.md' } });
-      send({ type: 'tool_execution_end', toolCallId: 'skill-read', toolName: 'read', isError: false, result: {} });
+      if (process.env.FAKE_PI_READ_SKILL !== 'unfinished') {
+        send({ type: 'tool_execution_end', toolCallId: 'skill-read', toolName: 'read', isError: process.env.FAKE_PI_READ_SKILL === 'error', result: {} });
+      }
     }
   }
   send({ type: 'agent_end', messages: [userMessage, assistantMessage], willRetry: false });
@@ -58,7 +63,7 @@ function completePrompt(message, aborted, fail = false) {
 
 let buffer = '';
 process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
+process.stdin.on('data', async (chunk) => {
   buffer += chunk;
   let idx;
   while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -73,6 +78,16 @@ process.stdin.on('data', (chunk) => {
       send({ id: record.id, type: 'response', command: 'get_state', success: true, data: { model: models.find((m) => m.id === modelArg) ?? models[0], isStreaming: false, sessionId: 'fake-session' } });
     } else if (record.type === 'prompt') {
       send({ id: record.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+      if (process.env.FAKE_PI_REAL_WORLD === '1') {
+        const { catalog } = await import('../../src/real-world/index.mjs');
+        const { default: answers } = await import('./real-world-answers.json', { with: { type: 'json' } });
+        scriptedTask ??= [...catalog.values()].find(t => record.message.trim() === t.description.trim());
+        if (!scriptedTask || (step && scriptedTask.turns[step - 1] !== record.message)) throw Error('Unexpected task prompt');
+        if (step++ === scriptedTask.turns.length) {
+          const target = { tests:'cases.json', review:'findings.json', docs:'README.md' }[scriptedTask.verification.kind] ?? 'service.mjs';
+          writeFileSync(target, answers[scriptedTask.problem_id]);
+        }
+      }
       const delay = process.env.FAKE_PI_STALL === '1' ? 60000 : Number(process.env.FAKE_PI_DELAY_MS ?? 5);
       const fail = process.env.FAKE_PI_FAIL_MODEL === modelArg
         || (process.env.FAKE_PI_FAIL_NO_EXTENSIONS === '1' && args.includes('--no-extensions'));

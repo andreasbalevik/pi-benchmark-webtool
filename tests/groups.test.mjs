@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp, referenceTimeoutMs } from '../src/server.mjs';
+import { createApp } from '../src/server.mjs';
 
 const fakePi = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-pi.mjs');
 let tmp;
@@ -175,38 +175,35 @@ test('presets without a group get singleton groups; group CRUD re-homes members'
   assert.ok(groupsAfter.json.items.some((g) => g.members.some((m) => m.id === c.id)));
 });
 
-test('reference timeout is factor times reference median, floored and capped', () => {
-  assert.equal(referenceTimeoutMs(20000, 600000), 40000);
-  assert.equal(referenceTimeoutMs(2000, 600000), 30000);
-  assert.equal(referenceTimeoutMs(600000, 600000), 600000);
-  assert.equal(referenceTimeoutMs(400000, 600000), 600000);
-  assert.equal(referenceTimeoutMs(null, 600000), 600000);
-  assert.equal(referenceTimeoutMs(20000, 600000, 3, 1000), 60000);
-});
-
-test('job created by group runs all members in order', async () => {
+test('group jobs rotate each round and task under identical limits', async () => {
+  const set = await api('POST', '/api/task-sets', { name: 'Rotation', problemIds: ['1', '2'] });
   const group = await makeGroup('RunGruppe');
   const a = await makePreset('RunA', 'fake/model-a', { groupId: group.id });
   const b = await makePreset('RunB', 'fake/model-a', { groupId: group.id, noExtensions: true });
 
-  const job = await api('POST', '/api/jobs', { taskSetId: setOneId, groupId: group.id, iterations: 1 });
+  const job = await api('POST', '/api/jobs', { taskSetId: set.json.id, groupId: group.id, iterations: 3 });
   assert.equal(job.status, 201, JSON.stringify(job.json));
-  assert.equal(job.json.planned, 3);
+  assert.equal(job.json.planned, 18);
   const finished = await waitForJob(job.json.id);
   assert.equal(finished.job.status, 'completed');
   assert.deepEqual(finished.configurations.map((c) => c.name), ['Plain Pi (reference)', 'RunA', 'RunB']);
   const claims = app.store.db.prepare("SELECT payload FROM events WHERE type = 'batch_claimed' AND entity_id = ? ORDER BY id")
     .all(job.json.id).map((r) => JSON.parse(r.payload));
-  assert.equal(claims[0].configSnapshotId, finished.configurations[0].snapshotId, 'reference batch runs first');
-
-  // Non-reference members run with the reference-derived time limit.
-  const timeoutEvents = app.store.db.prepare("SELECT payload FROM events WHERE type = 'timeout_applied'").all();
-  assert.equal(timeoutEvents.length, 2);
+  const ids = finished.configurations.map(c => c.snapshotId);
+  assert.deepEqual(claims.map(c => ids.indexOf(c.configSnapshotId)), [
+    0,1,2, 1,2,0, 2,0,1,
+    1,2,0, 2,0,1, 0,1,2,
+  ]);
+  const timeoutEvents = app.store.db.prepare(`SELECT payload FROM events JOIN executions e ON entity_id = e.id
+    WHERE type = 'timeout_applied' AND job_id = ?`).all(job.json.id);
+  assert.equal(timeoutEvents.length, 18);
   for (const row of timeoutEvents) {
-    const payload = JSON.parse(row.payload);
-    assert.equal(payload.timeoutMs, 10000); // test limit cap (10 s) below the 30 s floor
-    assert.equal(payload.factor, 2);
-    assert.equal(typeof payload.referenceMedianMs, 'number');
+    assert.deepEqual(JSON.parse(row.payload), { timeoutMs: 10000, stallTimeoutMs: 2000 });
+  }
+  for (const config of finished.configurations) {
+    const { limits } = JSON.parse(config.conditionManifest);
+    assert.equal(limits.schedule, 'rotate-v1');
+    assert.equal(limits.timeLimitS, 10);
   }
 
   const unknown = await api('POST', '/api/jobs', { taskSetId: setOneId, groupId: 'nope', iterations: 1 });

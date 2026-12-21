@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
-import { Card } from '@astryxdesign/core/Card';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Copy, ListChecks, Play, Plus, Trash2 } from 'lucide-react';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
@@ -10,7 +9,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { apiGet, apiSend } from '../api';
-import { Breadcrumb, ConfirmDialog, EmptyNotice, ErrorBanner, Loading, NativeSelect, PageHeader, clearDraft, loadDraft, saveDraft as persistDraft, usePolling } from '../components';
+import { Breadcrumb, ConfirmDialog, EmptyNotice, ErrorBanner, Loading, NativeSelect, PageHeader, SetupForm, FormPanel, clearDraft, loadDraft, saveDraft as persistDraft, usePolling } from '../components';
 
 export function ProblemSearch({
   onAdd, exclude,
@@ -49,13 +48,18 @@ export function ProblemSearch({
       <ErrorBanner error={error} />
       {results !== null ? (
         results.length === 0 ? <Text type="supporting">No matches. Try another search or clear the difficulty filter.</Text> : (
-          <ul className="plain-list">
+          <ul className="task-list">
             {results.map((p: any) => (
               <li key={p.problemId}>
-                <Text type="body">#{p.frontendId} {p.title} ({p.difficulty})</Text>{' '}
-                {exclude.includes(p.problemId)
-                  ? <Text type="supporting">already in the set</Text>
-                  : <Button label="Add" size="sm" variant="secondary" onClick={() => onAdd(p.problemId)} />}
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <VStack className="row-title" gap={1}>
+                    <Text weight="medium">#{p.frontendId} {p.title}</Text>
+                    <Text type="supporting">{p.difficulty}</Text>
+                  </VStack>
+                  {exclude.includes(p.problemId)
+                    ? <Text type="supporting">Already added</Text>
+                    : <Button label="Add" size="sm" variant="secondary" onClick={() => onAdd(p.problemId)} />}
+                </HStack>
               </li>
             ))}
           </ul>
@@ -86,7 +90,7 @@ export default function TaskSetsPage({ navigate }: { navigate: (p: string) => vo
               <ListChecks className="group-icon" />
               <VStack gap={1} className="row-title">
                 <a href={'/task-sets/' + set.id} onClick={e => { e.preventDefault(); navigate('/task-sets/' + set.id); }}>{set.name}</a>
-                <Text type="supporting">{set.problemIds.length} tasks</Text>
+                <Text type="supporting">{set.problemIds.length} {set.problemIds.length === 1 ? 'task' : 'tasks'}{set.development ? ` · JavaScript · ${set.development.levels[0]} easy · ${set.development.levels[1]} medium · ${set.development.levels[2]} hard · ${set.development.multiTurn} multi-turn` : ''}</Text>
               </VStack>
               <HStack gap={1} wrap="wrap" vAlign="center">
                 <Button label="Set up run" size="sm" icon={<Play size={14} />} isDisabled={!set.problemIds.length}
@@ -107,7 +111,7 @@ export default function TaskSetsPage({ navigate }: { navigate: (p: string) => vo
         </VStack>
       ) : !sets.error && <EmptyNotice title="No task sets yet" description="Choose tasks from the corpus or generate a set by difficulty and topic." />}
 
-      <ConfirmDialog
+      <ConfirmDialog isDestructive
         isOpen={Boolean(deleting)}
         title="Delete the task set?"
         body={`«${deleting?.name ?? ''}» is deleted. Old jobs still show the task text they used.`}
@@ -160,11 +164,12 @@ function TopicPreview({ coverage, titles, count }: {
 export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void }) {
   const facets = usePolling<any>(() => apiGet('/api/corpus/facets'), 0, true);
   const taskSetDraft = loadDraft<any>('draft-taskset-new');
-  const [mode, setMode] = useState(taskSetDraft?.mode ?? 'search');
+  const [mode, setMode] = useState(taskSetDraft?.mode ?? 'generate');
   const [newName, setNewName] = useState(taskSetDraft?.newName ?? '');
   const [picked, setPicked] = useState<string[]>(taskSetDraft?.picked ?? []);
   const [error, setError] = useState<string | null>(null);
   const [perTopic, setPerTopic] = useState<boolean>(taskSetDraft?.perTopic ?? false);
+  const [perDifficulty, setPerDifficulty] = useState<boolean>(taskSetDraft?.perDifficulty ?? false);
   const [generating, setGenerating] = useState(false);
   const [genCount, setGenCount] = useState<string | null>(taskSetDraft?.genCount ?? null);
   const count = genCount ?? (perTopic ? '1' : '5');
@@ -175,8 +180,8 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
   const [titles, setTitles] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    persistDraft('draft-taskset-new', { mode, newName, picked, perTopic, genCount, genDifficulty, genTopic, draft, draftName });
-  }, [mode, newName, picked, perTopic, genCount, genDifficulty, genTopic, draft, draftName]);
+    persistDraft('draft-taskset-new', { mode, newName, picked, perTopic, perDifficulty, genCount, genDifficulty, genTopic, draft, draftName });
+  }, [mode, newName, picked, perTopic, perDifficulty, genCount, genDifficulty, genTopic, draft, draftName]);
 
   useEffect(() => {
     const ids = [...new Set([...picked, ...(draft?.coverage ? [] : draft?.problemIds ?? [])])].filter((id) => !(id in titles));
@@ -220,6 +225,7 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
     try {
       const data = await apiSend<any>('/api/task-sets/generate', 'POST', {
         count: Number(count), difficulty: genDifficulty, topic: perTopic ? '' : genTopic, perTopic,
+        balanced: perDifficulty && !genDifficulty,
       });
       setDraft(data);
 
@@ -240,7 +246,7 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
   };
 
   return (
-    <VStack gap={4} maxWidth={760}>
+    <SetupForm>
       <Breadcrumb items={[{ label: 'Task sets', path: '/task-sets' }, { label: 'New task set' }]} navigate={navigate} />
       <PageHeader title="New task set" />
       <TabList value={mode} onChange={setMode} hasDivider>
@@ -249,8 +255,7 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
       </TabList>
       <ErrorBanner error={error ?? facets.error} />
 
-      {mode === 'search' ? <Card>
-        <VStack gap={4}>
+      {mode === 'search' ? <FormPanel>
           <TextInput label="Name of the new set" value={newName} onChange={setNewName} isRequired />
           <Text type="supporting">Selected tasks: {picked.length}</Text>
           <ProblemSearch exclude={picked} onAdd={(id) => setPicked((p) => [...p, id])} />
@@ -266,13 +271,13 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
             <Button label="Create task set" variant="primary" isDisabled={!newName.trim() || picked.length === 0} onClick={() => void create()} />
             <Button label="Cancel" variant="ghost" onClick={() => navigate('/task-sets')} />
           </HStack>
-        </VStack>
-      </Card> : <Card>
-        <VStack gap={4}>
+      </FormPanel> : <FormPanel>
           <CheckboxInput label="Sample every topic" value={perTopic} isDisabled={generating}
             onChange={checked => { resetPreview(); setPerTopic(checked); }} />
+          <CheckboxInput label="Sample every difficulty" value={perDifficulty} isDisabled={generating || perTopic || Boolean(genDifficulty)}
+            onChange={checked => { resetPreview(); setPerDifficulty(checked); }} />
           <HStack gap={3} wrap="wrap" vAlign="end">
-            <TextInput label={perTopic ? 'Tasks per topic and difficulty' : 'Number of tasks'} value={count}
+            <TextInput label={perTopic ? 'Number of tasks per topic and difficulty' : 'Number of tasks'} value={count}
               isDisabled={generating} onChange={v => { resetPreview(); setGenCount(v.replace(/[^0-9]/g, '')); }} />
             <NativeSelect label="Difficulty" value={genDifficulty} disabled={generating}
               onChange={value => { resetPreview(); setGenDifficulty(value); }}>
@@ -290,6 +295,9 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
           {perTopic && valid && <Text type="supporting">
             {topicCount} topics × {count} {genDifficulty || 'each of Easy, Medium and Hard'} · Up to {requested} unique tasks
           </Text>}
+          {!perTopic && perDifficulty && !genDifficulty && valid && <Text type="supporting">
+            Balanced across Easy, Medium and Hard · {count} tasks
+          </Text>}
           {draft ? (
             <VStack gap={3}>
               {draft.coverage ? <>
@@ -298,6 +306,9 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
               </> : <>
                 {!draft.satisfied && <Banner status="warning" title="Fewer tasks than requested"
                   description={`Only ${draft.matched} of ${draft.requested} tasks match the filters.`} />}
+                {draft.difficultyCounts && <Text type="supporting">
+                  {Object.entries(draft.difficultyCounts).map(([d, n]) => `${d} ${n}`).join(' · ')}
+                </Text>}
                 <Text type="body">Draft: {draft.problemIds.map((id: string, i: number) => withTitle(id, i)).join(' · ')}</Text>
               </>}
               <HStack gap={2} wrap="wrap" vAlign="end">
@@ -307,8 +318,7 @@ export function TaskSetCreatePage({ navigate }: { navigate: (p: string) => void 
               </HStack>
             </VStack>
           ) : null}
-        </VStack>
-      </Card>}
-    </VStack>
+      </FormPanel>}
+    </SetupForm>
   );
 }

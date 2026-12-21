@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -113,9 +113,14 @@ after(async () => {
 });
 
 test('package preset fetches latest at run time and records resolved version and commit', async () => {
+  const localDir = path.join(tmp, 'extensions', 'packages', 'fixture-pkg');
+  await mkdir(localDir, { recursive: true });
+  const localFile = path.join(localDir, 'local.txt');
+  await writeFile(localFile, 'keep');
   const { stdout: head1 } = await git(['rev-parse', 'HEAD'], repoDir);
   const job1 = await api('POST', '/api/jobs', { taskSetId, presetIds: [presetId], iterations: 1 });
   assert.equal(job1.status, 201, JSON.stringify(job1.json));
+  assert.equal(await readFile(localFile, 'utf8'), 'keep');
   const finished1 = await waitForJob(job1.json.id);
   assert.equal(finished1.job.status, 'completed');
   const execution1 = finished1.executions[0];

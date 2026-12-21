@@ -27,24 +27,29 @@ without trusting a raw log dump.
 
 ## Positioning
 
-Reference-first, equal-basis comparison. Every group starts with plain
-Pi (no extensions, no instructions) as the reference, reference batches
-run first, and per-configuration time limits derive from the reference
-median (2×, floored and capped). Finished jobs are normalized so only
+Every group starts with plain Pi (no extensions, no instructions) as
+the reference. Rotate the starting configuration by task and iteration.
+Apply the same time and stall limits to every configuration. Count all
+assistant responses once per attempt, including cache reads and writes.
+Finished jobs are normalized so only
 task iterations every configuration completed enter the comparison.
-The winner is decided by rank sum across median duration, duration
-range (consistency) and token usage, with median duration breaking
-ties; completed counts are reported but carry no weight, because
-configurations can cover different numbers of runs and task sets.
+Reserve trophies for finished comparisons with at least five measurements
+per shared task, a 10% advantage (10 points for rates) and two-sided
+paired sign-test p < 0.05 against each opponent. Keep observed places
+visible while the lead is provisional. Compare task-level
+example pass rates, usable results including failures in the denominator,
+then relative time, complete token usage and within-task variation.
+Timing requires repeated shared measurements. Small performance differences
+under 2% count as ties. Report changes against Plain Pi when available.
 
 ## Operating Context
 
 Runs on the user's own machine: Node.js 24+, Pi CLI 1.10.0 on the host
 with at least one provider configured, Express API plus built React
 client served on loopback (port 4317; Docker Compose also binds
-loopback only). Jobs execute sequentially on the host; a running job
-polls live figures every two seconds, including a computed preview
-report before completion. Records live in one local SQLite store by
+loopback only). Jobs execute sequentially on the host; the active queue and job views
+refresh every two seconds. Job status stays on those pages so the sidebar
+needs no background requests. A running job has a preview report. Records live in one local SQLite store by
 default outside the repository (`BENCH_DATA_DIR`, system temp
 directory), so a fresh clone starts with an empty database.
 
@@ -60,7 +65,7 @@ directory), so a fresh clone starts with an empty database.
 - Results compare one version per configuration, then let users inspect
   task sets, versions and runs. Git dates describe tested commits.
   A version selected for coverage alone is labelled explicitly.
-- Group jobs run reference-first. A stall watchdog aborts executions with no
+- Group jobs run in rotating order. A stall watchdog aborts executions with no
   Pi activity for 90 seconds. Unsuccessful executions get one
   automatic retry; remaining gaps can be rerun or normalized.
 - Original executions and snapshots are never mutated. Normalization
@@ -96,14 +101,15 @@ cloning: no user-specific data, paths, or results live in the checkout.
 
 ## Product Principles
 
-1. Reference first, equal basis: compare only what every configuration
+1. Equal basis: compare only what every configuration
    actually completed, against plain Pi.
 2. Local-first and explicit about cost: runs happen on the user's
    machine, and paid provider calls never happen without approval.
 3. Preserve originals: stored executions and snapshots are immutable;
    all comparison logic is reporting-only and reversible.
 4. Answer first, evidence below: one plain-language verdict, then the
-   side-by-side proof, then detail on demand.
+   side-by-side proof, then detail on demand. Presentation follows the
+   Presentation Guideline in DESIGN.md: minimal text, visual results.
 5. Log like receipts: every run leaves inspectable logs and paths the
    user can take to another tool for analysis.
 

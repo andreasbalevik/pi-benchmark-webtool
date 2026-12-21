@@ -1,8 +1,7 @@
-import { winningMargin } from '../winningMargin';
+import { ObservationSummary } from '../ObservationSummary';
+import { winningMargin, referenceSummary } from '../winningMargin';
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
-import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Collapsible } from '@astryxdesign/core/Collapsible';
@@ -15,21 +14,13 @@ import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { apiGet, apiSend } from '../api';
 import {
-  Breadcrumb, EmptyNotice, ErrorBanner, JobStatusBadge, Loading, NativeSelect, PageHeader, TableScroll,
-  usePolling, fmtDate, fmtDuration,
+  Breadcrumb, StatusText, follow, EmptyNotice, ErrorBanner, JobStatus, Loading, NativeSelect, PageHeader, TableScroll,
+  usePolling, fmtDate, fmtDuration, commitUrl,
 } from '../components';
-import { Ranking } from './Dashboard';
+import { Basis, MethodButton, Ranking } from './Dashboard';
 
 function winnerOf(comparison: any, configurations: any[]) {
   return configurations.find((c) => c.snapshotId === comparison?.winnerSnapshotId) ?? null;
-}
-
-// Completed counts carry no weight in ranking. Configurations sort by
-// the server-computed rank sum across median duration, consistency
-// and token usage; median duration breaks score ties, and
-// configurations without a duration figure sort last.
-function byMedianDuration(a: any, b: any) {
-  return (a.duration.median ?? Infinity) - (b.duration.median ?? Infinity);
 }
 
 function byScore(comparison: any) {
@@ -37,19 +28,21 @@ function byScore(comparison: any) {
     const sa = comparison?.scores?.[a.snapshotId] ?? Number.POSITIVE_INFINITY;
     const sb = comparison?.scores?.[b.snapshotId] ?? Number.POSITIVE_INFINITY;
     if (sa !== sb) return sa - sb;
-    return byMedianDuration(a, b);
+    return 0;
   };
 }
 
 function versionTag(v: any) {
-  return v.version ? `${v.folder} v${v.version}` : `${v.folder}@${String(v.sha256).slice(0, 8)}`;
+  return v.version ? `${v.folder} skill v${v.version}` : `${v.folder}@${String(v.sha256).slice(0, 8)}`;
 }
 
 function configLabel(c: any) {
   const versions = (c?.skillVersions ?? []) as any[];
-  if (!c?.name || !versions.length) return c?.name ?? '';
-  const tags = versions.map(versionTag).join(', ');
-  return `${c.name} (${tags})`;
+  if (!c?.name) return c?.name ?? '';
+  const tags = versions.map(versionTag);
+  if (c.globalInstructions) tags.push(`instructions v${c.globalInstructionsVersion ?? '?'}`);
+  if (!tags.length) return c.name;
+  return `${c.name} (${tags.join(', ')})`;
 }
 
 function fmtTokens(n: number) {
@@ -65,72 +58,67 @@ function fmtCost(n: number) {
 function conclusion(comparison: any, configurations: any[]) {
   const [first, second] = [...configurations].sort(byScore(comparison));
   if (!second) return {
-    headline: first ? first.name + ' completed ' + first.successful + '/' + first.planned + ' tasks.' : 'No configurations.',
+    headline: first ? first.name + ' completed ' + first.successful + '/' + first.planned + ' executions.' : 'No configurations.',
     supporting: '',
   };
   if (!comparison.winnerSnapshotId) {
-    const tied = configurations.filter(c => comparison.scores[c.snapshotId] === comparison.scores[first.snapshotId]
-      && c.duration.median === first.duration.median);
-    return { headline: 'Tied for first', supporting: tied.map(c => c.name).join(' · ') };
+    return comparison.leaderSnapshotId
+      ? { headline: first.name + ' leads', supporting: 'Winner requirements unmet' }
+      : { headline: 'No clear winner', supporting: 'No setup beat every other setup head to head.' };
   }
-  const result = (c: any) => ({ score: comparison.scores[c.snapshotId], duration: c.duration });
   const label = first.name === second.name ? configLabel : (c: any) => c.name;
   return {
     headline: label(first) + ' won.',
-    supporting: winningMargin(result(first), result(second), label(second)),
+    supporting: winningMargin(first.decision, label(second)),
   };
 }
 
 export function ArchivedResults({ navigate }: { navigate: (p: string) => void }) {
   const { data, error, loading, reload } = usePolling<any>(() => apiGet('/api/results/archived'), 0, true);
-  const items = (data?.items ?? []).map((j: any) => ({
-    ...j,
-    _key: j.jobId,
-    _configs: (j.configurations ?? []).map((c: any) => c.name).join(' + '),
-    _done: (j.configurations ?? []).map((c: any) => `${c.successful}/${c.planned}`).join(' · '),
-  }));
-  const columns = [
-    { key: 'createdAt', header: 'Run', renderCell: (r: any) => fmtDate(r.createdAt) },
-    { key: 'taskSetName', header: 'Task set' },
-    { key: '_configs', header: 'Configurations' },
-    { key: '_done', header: 'Completed per configuration' },
-    { key: 'archivedAt', header: 'Archived', renderCell: (r: any) => fmtDate(r.archivedAt) },
-    {
-      key: '_open', header: 'Action', renderCell: (r: any) => (
-        <Button label="Open" size="sm" variant="secondary" onClick={() => navigate(`/results/job/${r.jobId}`)} />
-      ),
-    },
-  ];
+  const items = data?.items ?? [];
   return (
     <VStack gap={4}>
       <ErrorBanner error={error} onRetry={reload} />
-      {loading && !data ? <Loading /> : items.length === 0 ? (
-        <Card padding={0}>
-          <EmptyNotice
-            title="Nothing archived yet"
-            description="When you delete a group, its runs are archived here instead of being deleted. Run the same setup again and the results return to Results."
-          />
-        </Card>
-      ) : (
-        <Card padding={0}><TableScroll><Table data={items} columns={columns as any} idKey="_key" /></TableScroll></Card>
-      )}
+      <VStack className={items.length ? "panel tabular" : undefined}>
+        {loading && !data ? <Loading /> : !items.length && !error ? (
+          <EmptyNotice title="Nothing archived yet"
+            description="Runs from deleted groups return to Results when the same setup runs again." />
+        ) : items.map((job: any) => {
+          const path = '/results/job/' + job.jobId;
+          return (
+            <HStack key={job.jobId} className="manage-row run-row" gap={3} vAlign="center" wrap="wrap">
+              <VStack className="row-title" gap={1}>
+                <a href={path} onClick={follow(navigate, path)}>{job.taskSetName}</a>
+                <Text type="supporting">{fmtDate(job.createdAt)} · Archived {fmtDate(job.archivedAt)}</Text>
+              </VStack>
+              <VStack className="run-progress" gap={1}>
+                {(job.configurations ?? []).map((c: any) => (
+                  <Text key={c.snapshotId}>{c.name} · {c.successful}/{c.planned} completed</Text>
+                ))}
+              </VStack>
+              <Button label="Open" size="sm" variant="secondary" onClick={() => navigate(path)} />
+            </HStack>
+          );
+        })}
+      </VStack>
     </VStack>
   );
 }
 
-function ComparisonReport({ data, headerDescription, navigate, error, onReload, children, embedded = false, verbosity = 'full' }: {
+function ComparisonReport({ data, headerDescription, navigate, error, onReload, children, embedded = false }: {
   data: any; headerDescription: string; navigate: (p: string) => void;
   error?: string | null; onReload?: () => void; children?: ReactNode;
-  embedded?: boolean; verbosity?: 'summary' | 'dataset' | 'full';
+  embedded?: boolean;
 }) {
   const { configurations, perProblem, headToHead } = data;
   const eligible = data.comparison.level === 'benchmark' && !['running', 'waiting', 'cancelling'].includes(data.status);
   const comparison = eligible ? data.comparison : { ...data.comparison, winnerSnapshotId: null };
-  const isSummary = verbosity === 'summary';
-  const isFull = verbosity === 'full';
-  const verdict = eligible ? conclusion(comparison, configurations) : {
+  const verdict = eligible ? conclusion(comparison, configurations) : comparison.level === 'preview' ? {
+    headline: 'Provisional order',
+    supporting: 'Single measurements included',
+  } : {
     headline: 'Observations only',
-    supporting: 'A ranking requires a finished run and at least two shared iterations.',
+    supporting: 'No shared measurements under matching conditions.',
   };
   const winner = winnerOf(comparison, configurations);
   const ranked = [...configurations].sort(byScore(comparison));
@@ -140,10 +128,6 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
   const perTaskLeaderId = eligible && headToHead.problemsCompared > 0 && winCounts.filter((n: number) => n === maxWins).length === 1
     ? configurations[winCounts.indexOf(maxWins)]?.snapshotId ?? null
     : null;
-  const cfgName = (snapshotId: string) => {
-    const found = configurations.find((c: any) => c.snapshotId === snapshotId);
-    return found ? configLabel(found) : snapshotId;
-  };
   const perProblemColumns = [
     {
       key: 'title', header: 'Task',
@@ -160,46 +144,36 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
           <VStack gap={1}>
             <Text type="body" weight={fastest ? 'semibold' : undefined}>{fmtDuration(median)}</Text>
             {median ? <ProgressBar label={`Median ${configLabel(c)}`} value={Math.round((median / (rowMax || 1)) * 100)} variant={fastest ? 'success' : 'neutral'} isLabelHidden /> : null}
-            {fastest ? <Badge variant="success" label="Fastest" /> : null}
+            {fastest ? <StatusText color="success">Fastest</StatusText> : null}
           </VStack>
         );
       },
     })),
   ];
 
-  const summaryRows = (() => {
-    const byName = new Map<string, any[]>();
-    for (const c of ranked) {
-      const list = byName.get(c.name) ?? [];
-      list.push(c);
-      byName.set(c.name, list);
-    }
-    return [...byName.values()].flat();
-  })();
-  const matrixConfigs = isSummary ? summaryRows : ranked;
   const completionRate = (c: any) => (c.planned > 0 ? c.successful / c.planned : 0);
-  const medianValues = matrixConfigs.map((c: any) => c.duration.median).filter((v: any) => v !== null);
+  const medianValues = ranked.map((c: any) => c.duration.median).filter((v: any) => v !== null);
   const bestMedian = medianValues.length ? Math.min(...medianValues) : null;
   const slowestMedian = medianValues.length ? Math.max(...medianValues) : null;
   const winsOf = (c: any) => headToHead?.wins?.[c.snapshotId] ?? 0;
-  const bestWins = headToHead?.problemsCompared > 0 && matrixConfigs.length ? Math.max(...matrixConfigs.map(winsOf)) : null;
-  const rangeOf = (c: any) => (c.duration.median === null ? null : c.duration.max - c.duration.min);
-  const rangeValues = matrixConfigs.map(rangeOf).filter((v: any) => v !== null);
+  const bestWins = headToHead?.problemsCompared > 0 && ranked.length ? Math.max(...ranked.map(winsOf)) : null;
+  const rangeOf = (c: any) => c.evidence.spread;
+  const rangeValues = ranked.map(rangeOf).filter((v: any) => v !== null);
   const tightestRange = rangeValues.length ? Math.min(...rangeValues) : null;
-  const tokenOf = (c: any) => c.usage?.meanPerExecution ?? null;
-  const tokenValues = matrixConfigs.map(tokenOf).filter((v: any) => v !== null);
-  const bestTokens = tokenValues.length ? Math.min(...tokenValues) : null;
+  const tokenOf = (c: any) => c.usage?.executions === c.duration.executionCount ? c.usage.meanPerExecution : null;
+  const tokenValues = ranked.map(tokenOf).filter((v: any) => v !== null);
+  const bestTokens = tokenValues.length === ranked.length ? Math.min(...tokenValues) : null;
   const slowestTokens = tokenValues.length ? Math.max(...tokenValues) : null;
-  const costOf = (c: any) => c.cost?.meanPerExecution ?? null;
-  const costValues = matrixConfigs.map(costOf).filter((v: any) => v !== null);
+  const costOf = (c: any) => c.cost?.executions === c.duration.executionCount ? c.cost.meanPerExecution : null;
+  const costValues = ranked.map(costOf).filter((v: any) => v !== null);
   const bestCost = costValues.length ? Math.min(...costValues) : null;
   const slowestCost = costValues.length ? Math.max(...costValues) : null;
   const locOf = (c: any) => c.loc?.median ?? null;
-  const locValues = matrixConfigs.map(locOf).filter((v: any) => v !== null);
+  const locValues = ranked.map(locOf).filter((v: any) => v !== null);
   const bestLoc = locValues.length ? Math.min(...locValues) : null;
   const slowestLoc = locValues.length ? Math.max(...locValues) : null;
   const processOf = (c: any, key: string) => c.process?.[key] ?? null;
-  const processValues = (key: string) => matrixConfigs.map((c: any) => processOf(c, key)).filter((v: any) => v !== null);
+  const processValues = (key: string) => ranked.map((c: any) => processOf(c, key)).filter((v: any) => v !== null);
   const toolErrorValues = processValues('toolErrors');
   const bestToolErrors = toolErrorValues.length ? Math.min(...toolErrorValues) : null;
   const slowestToolErrors = toolErrorValues.length ? Math.max(...toolErrorValues) : null;
@@ -210,14 +184,20 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
 
   const matrixCell = (area: string, c: any) => {
     const isWinner = winner?.snapshotId === c.snapshotId;
-    const cell = (value: string, best: boolean, badge: string | null, delta: string | null, bar?: any) => (
+    const cell = (value: string, best = false, badge: string | null = null, delta: string | null = null, bar?: ReactNode) => (
       <VStack gap={1} className={isWinner ? 'bench-winner-cell' : undefined}>
         <Text type="body" weight={best || isWinner ? 'semibold' : undefined}>{value}</Text>
         {bar}
-        {badge ? <Badge variant="success" label={badge} /> : delta ? <Text type="supporting">{delta}</Text> : null}
+        {badge ? <StatusText color="success">{badge}</StatusText> : delta ? <Text type="supporting">{delta}</Text> : null}
       </VStack>
     );
     if (area === 'iterations') return String(c.duration.distinctIterationCount);
+    if (area === 'checks') {
+      const { passed, trials, incorrect, missing, unverified } = c.evidence;
+      return trials ? passed + ' passed · ' + incorrect + ' incorrect · ' + missing + ' missing · ' + unverified + ' unverified · ' + c.evidence.runFailures + ' run failures' : '—';
+    }
+    if (area === 'usable') return c.evidence.trials ? c.evidence.usable + '/' + c.evidence.trials : '—';
+    if (area === 'reference') return c.reference ? referenceSummary(c.reference) : 'Baseline';
     if (area === 'completed') {
       return cell(`${c.successful}/${c.planned}`, false, null, null,
         <ProgressBar label={`${configLabel(c)} completion`} value={c.planned ? Math.round(completionRate(c) * 100) : 0} variant="neutral" isLabelHidden />);
@@ -236,7 +216,7 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
     if (area === 'range') {
       const range = rangeOf(c);
       const best = eligible && range !== null && range === tightestRange;
-      return cell(c.duration.median === null ? '—' : `${fmtDuration(c.duration.min)}–${fmtDuration(c.duration.max)}`, best, best ? 'Most consistent' : null, null);
+      return cell(range === null ? '—' : fmtDuration(range), best, best ? 'Most consistent' : null, null);
     }
     if (area === 'tokens') {
       const mean = tokenOf(c);
@@ -254,7 +234,7 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
     }
     if (area === 'loc') {
       const medianLoc = locOf(c);
-      const best = eligible && medianLoc !== null && medianLoc === bestLoc;
+      const best = false;
       const delta = !best && medianLoc !== null && bestLoc ? `+${Math.round(((medianLoc / bestLoc) - 1) * 100)}% more` : null;
       return cell(medianLoc === null ? 'no data' : Math.round(medianLoc).toLocaleString('en-US'), best, best ? 'Fewest' : null, delta,
         medianLoc !== null && slowestLoc ? <ProgressBar label={`${configLabel(c)} lines of code`} value={Math.round((medianLoc / slowestLoc) * 100)} variant={best ? 'success' : 'neutral'} isLabelHidden /> : null);
@@ -282,10 +262,13 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
 
   const matrixAreas = [
     { key: 'iterations', label: 'Iterations' },
-    { key: 'completed', label: 'Completed' },
+    { key: 'checks', label: 'Example checks' },
+    { key: 'usable', label: 'Usable / shared trials' },
+    ...(ranked.some((c: any) => c.reference) ? [{ key: 'reference', label: 'vs Plain Pi' }] : []),
+    { key: 'completed', label: 'Completed in timing sample' },
     { key: 'median', label: 'Median duration' },
     ...(bestWins !== null ? [{ key: 'fastest', label: 'Fastest tasks' }] : []),
-    ...(bestMedian !== null ? [{ key: 'range', label: 'Duration range' }] : []),
+    ...(bestMedian !== null ? [{ key: 'range', label: 'Within-task spread' }] : []),
     ...(tokenValues.length ? [{ key: 'tokens', label: 'Token usage / execution' }] : []),
     ...(costValues.length && costValues.some((v: number) => v > 0) ? [{ key: 'cost', label: 'Cost / execution' }] : []),
     ...(locValues.length ? [{ key: 'loc', label: 'Lines of code (median)' }] : []),
@@ -298,7 +281,7 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
       key: '_area', header: 'Area',
       renderCell: (r: any) => <Text type="body" weight="semibold">{r.label}</Text>,
     },
-    ...matrixConfigs.map((c: any) => ({
+    ...ranked.map((c: any) => ({
       key: `m-${c.snapshotId}`,
       header: configLabel(c),
       renderCell: (r: any) => matrixCell(r.key, c),
@@ -314,31 +297,38 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
         />
       )}
       <ErrorBanner error={error ?? null} onRetry={onReload} />
-      <VStack gap={2}>
-        <Heading level={2}>Conclusion</Heading>
-        <HStack gap={2} wrap="wrap" vAlign="center">
-          <Text type="large" weight="semibold">{verdict.headline}</Text>
-          {verdict.supporting && <Text type="body">{verdict.supporting}</Text>}
-        </HStack>
-      </VStack>
-
-      {matrixConfigs.length >= 2 ? (
+      {!embedded && ranked.length > 1 && Object.keys(comparison.scores ?? {}).length > 0 ? (
         <VStack gap={2}>
-          <Heading level={2}>Side-by-side comparison</Heading>
+          <HStack hAlign="between" vAlign="center">
+            <Heading level={2}>{eligible ? 'Ranking' : 'Provisional ranking'}</Heading>
+            <MethodButton />
+          </HStack>
+          <VStack className="panel">
+            <Ranking navigate={navigate} link={() => undefined} report={{
+              comparable: true, award: comparison.award, winnerId: comparison.winnerSnapshotId, iterations: data.iterations,
+              matched: ranked[0].evidence.tasks,
+              rows: ranked.map(c => ({ ...c, id: c.snapshotId, score: comparison.scores[c.snapshotId] })),
+            }} />
+            <HStack className="group-foot" gap={2}>
+              <Text type="supporting">{ranked[0].duration.distinctIterationCount} iterations · {ranked[0].evidence.verifiedTasks}/{ranked[0].evidence.totalTasks} tasks passed by all</Text>
+            </HStack>
+          </VStack>
+        </VStack>
+      ) : !embedded && <Text weight="semibold">{verdict.headline}</Text>}
+      {!embedded && ranked.length >= 2 && (
+        <Collapsible defaultIsOpen={false} trigger={<Text weight="semibold">Measurements</Text>}>
           <Card padding={0}>
             <TableScroll><Table data={matrixAreas} columns={matrixColumns as any} idKey="key" /></TableScroll>
           </Card>
-          <Text type="supporting">Lowest rank sum wins. Median time breaks ties.</Text>
-        </VStack>
-      ) : null}
+        </Collapsible>
+      )}
 
-      {!isSummary ? (
       <Collapsible
         defaultIsOpen={false}
         trigger={(
           <VStack gap={1}>
             <Text type="large" weight="semibold">Supporting points</Text>
-            <Text type="supporting">Completion, speed and per-task wins behind the matrix.</Text>
+            <Text type="supporting">Completion, speed and per-task wins.</Text>
           </VStack>
         )}
       >
@@ -424,18 +414,14 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
           )}
         </VStack>
       </Collapsible>
-      ) : null}
 
-      {verbosity !== 'summary' ? (
-        <VStack gap={2}>
-          <Heading level={2}>Details per task</Heading>
-          <Card padding={0}>
-            <TableScroll minWidth={640}><Table data={perProblem} columns={perProblemColumns as any} idKey="problemId" emptyState="No tasks in this job." /></TableScroll>
-          </Card>
-        </VStack>
-      ) : null}
+      <VStack gap={2}>
+        <Heading level={2}>Details per task</Heading>
+        <Card padding={0}>
+          <TableScroll minWidth={configurations.length === 1 ? 0 : 640}><Table data={perProblem} columns={perProblemColumns as any} idKey="problemId" emptyState="No tasks in this job." /></TableScroll>
+        </Card>
+      </VStack>
 
-      {isFull ? (
       <VStack gap={2}>
         <Heading level={2}>Contributors</Heading>
         <VStack gap={2}>
@@ -456,9 +442,7 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
           ))}
         </VStack>
       </VStack>
-      ) : null}
 
-      {isFull ? (
       <VStack gap={2}>
         <Heading level={2}>Conditions and exclusions</Heading>
         <VStack gap={3}>
@@ -467,7 +451,7 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
               <VStack gap={1}>
                 <HStack gap={2} vAlign="center">
                   <Text type="large" weight={winner?.snapshotId === c.snapshotId ? 'semibold' : undefined}>{configLabel(c)}</Text>
-                  {winner?.snapshotId === c.snapshotId ? <Badge variant="success" label="Winner" /> : null}
+                  {winner?.snapshotId === c.snapshotId ? <StatusText color="success">Winner</StatusText> : null}
                 </HStack>
                 <Text type="supporting">{c.provider}/{c.modelId} · Pi {c.piVersion ?? '?'} · {c.runner ?? '?'}</Text>
                 <Text type="supporting">
@@ -475,8 +459,12 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
                     ? `Packages: ${(c.packagesResolved ?? []).map((p: any) => `${p.slug} ${p.version} (${String(p.commit).slice(0, 7)})`).join(', ')} · `
                     : ''}
                   {c.extensionCount} extension file(s)
-                  {c.limits ? ` · limits ${c.limits.timeLimitS}s / ${c.limits.cpus} CPU / ${c.limits.memoryMb} MB` : ''}
+                  {c.limits ? ` · ${c.limits.schedule === 'rotate-v1' ? 'rotating order · limit' : 'legacy cap'} ${c.limits.timeLimitS}s / ${c.limits.cpus} CPU / ${c.limits.memoryMb} MB` : ''}
                 </Text>
+                <ObservationSummary data={c.observations} />
+                {c.usageCorrections?.recalculated || c.usageCorrections?.incomplete ? (
+                  <Text type="supporting">Token totals · {c.usageCorrections.recalculated} recalculated · {c.usageCorrections.incomplete} incomplete</Text>
+                ) : null}
                 <Text type="supporting">
                   Excluded from the duration figure:{' '}
                   {Object.entries(c.exclusions ?? {}).filter(([reason, n]: any) => reason !== 'normalized' && n > 0).length
@@ -488,7 +476,6 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
           ))}
         </VStack>
       </VStack>
-      ) : null}
 
       {children}
     </VStack>
@@ -498,21 +485,34 @@ function ComparisonReport({ data, headerDescription, navigate, error, onReload, 
 const ACTIVE_JOB_STATUSES = ['waiting', 'running', 'cancelling'];
 
 function ProjectedPlacement({ projection, navigate }: { projection: any; navigate: (p: string) => void }) {
-  const rows = projection?.rows ?? [];
-  if (!projection || !rows.some((r: any) => r.duration?.median != null || r.score != null)) return null;
+  const { job, rows, groupId } = projection;
+  const hasReference = rows.some((row: any) => row.isReference);
   return (
     <VStack gap={3}>
-      <Heading level={2}>Projected placement</Heading>
-      <Text type="supporting">
-        Assumed final ranking in {projection.setName} if the current run continues like this.
-        Dashed rows come from this running job ({projection.job.succeeded} of {projection.job.planned} executions finished so far);
-        solid rows are finished results in the same group. Ranks use the same criteria as the final comparison.
-      </Text>
-      <Ranking
-        report={projection}
-        navigate={navigate}
-        link={(row: any) => `/results/config-group/${projection.groupId}?config=${encodeURIComponent(row.preset ?? row.id)}`}
-      />
+      <HStack gap={3} wrap="wrap" hAlign="between" vAlign="center">
+        <PageHeader title="Preview report" description={projection.setName} />
+        <MethodButton />
+      </HStack>
+      <HStack gap={3} vAlign="center">
+        <JobStatus status={job.status} />
+        <Text weight="semibold">{job.succeeded}/{job.planned} succeeded</Text>
+        {projection.comparable && <Text type="supporting">
+          {projection.observationsOnly ? 'Provisional order' : 'Live ranking'} · {rows[0].evidence.trials} trials for leader · {rows[0].modelId}
+        </Text>}
+      </HStack>
+      <VStack className="panel">
+        <Ranking
+          report={projection}
+          live
+          navigate={navigate}
+          link={row => row.provisional || !groupId ? undefined
+            : '/results/config-group/' + groupId + '?set=' + projection.setKey + '&config=' + encodeURIComponent(row.preset ?? row.id)}
+        />
+        <HStack className="group-foot" gap={3} wrap="wrap">
+          <Basis report={projection} />
+          {!hasReference && <Text type="supporting">Plain Pi unavailable</Text>}
+        </HStack>
+      </VStack>
     </VStack>
   );
 }
@@ -526,31 +526,24 @@ export function JobResultsPage({ jobId, navigate }: { jobId: string; navigate: (
   if (loading && !data) return <Loading />;
   if (!data) return <ErrorBanner error={error ?? 'Result not found.'} onRetry={reload} />;
   const isActive = ACTIVE_JOB_STATUSES.includes(data.status);
-  const succeeded = data.configurations.reduce((n: number, c: any) => n + c.successful, 0);
-  const planned = data.configurations.reduce((n: number, c: any) => n + c.planned, 0);
+  const projection = isActive ? data.projection : null;
   return (
-    <VStack gap={4}>
+    <VStack gap={5}>
       <Breadcrumb items={[{ label: 'Results', path: '/results' }, { label: data.taskSetName ?? 'Job result' }]} navigate={navigate} />
-      {isActive ? (
-        <Banner
-          status="info"
-          title="Preview report"
-          description={`Live figures from the data available so far: ${succeeded} of ${planned} executions succeeded and the job is ${data.status}. Numbers update as executions finish; the final report is fixed when the job ends.`}
-        />
-      ) : null}
-    {isActive && data.projection ? <ProjectedPlacement projection={data.projection} navigate={navigate} /> : null}
-    <ComparisonReport
-      data={data}
-      navigate={navigate}
-      error={error}
-      onReload={reload}
-      headerDescription={`Job from ${fmtDate(data.createdAt)} · ${data.configurations.length} configurations compared`}
-    >
-      <HStack gap={2}>
-        <Button label="All results" variant="secondary" onClick={() => navigate('/results')} />
-        <Button label="Open the job" variant="ghost" onClick={() => navigate(`/jobs/${jobId}`)} />
-      </HStack>
-    </ComparisonReport>
+      {projection && <ProjectedPlacement projection={projection} navigate={navigate} />}
+      <ComparisonReport
+        embedded={Boolean(projection)}
+        data={data}
+        navigate={navigate}
+        error={error}
+        onReload={reload}
+        headerDescription={`Job from ${fmtDate(data.createdAt)} · ${data.configurations.length} ${data.configurations.length === 1 ? 'configuration' : 'configurations compared'}`}
+      >
+        <HStack gap={2}>
+          <Button label="All results" variant="secondary" onClick={() => navigate('/results')} />
+          <Button label="Open the job" variant="ghost" onClick={() => navigate(`/jobs/${jobId}`)} />
+        </HStack>
+      </ComparisonReport>
     </VStack>
   );
 }
@@ -580,29 +573,6 @@ export function RerunSameTestButton({ jobId, navigate, status }: { jobId: string
   );
 }
 
-function RunList({ runs, navigate }: { runs: any[]; navigate: (p: string) => void }) {
-  return (
-    <Card>
-      <VStack gap={3}>
-        {runs.map((run: any) => (
-          <HStack key={run.jobId} gap={3} wrap="wrap" vAlign="center">
-            <Text type="body">{fmtDate(run.createdAt)}</Text>
-            <JobStatusBadge status={run.status} />
-            <Text type="supporting">{run.successful}/{run.planned} succeeded</Text>
-            {run.winnerName ? (
-              <Text type="supporting">
-                Winner: <Text type="supporting" weight="semibold">{run.winnerName}</Text>
-              </Text>
-            ) : null}
-            <Button label="Open" size="sm" variant="secondary" onClick={() => navigate(`/results/job/${run.jobId}`)} />
-            <RerunSameTestButton jobId={run.jobId} navigate={navigate} status={run.status} />
-          </HStack>
-        ))}
-      </VStack>
-    </Card>
-  );
-}
-
 function diffLines(aText: string, bText: string) {
   const a = String(aText ?? '').split('\n');
   const b = String(bText ?? '').split('\n');
@@ -626,12 +596,6 @@ function diffLines(aText: string, bText: string) {
   return out;
 }
 
-function commitUrl(source: string | null | undefined, commit: string) {
-  if (!source) return null;
-  const repo = source.replace(/\/$/, '').replace(/\.git$/, '');
-  return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(repo) ? `${repo}/commit/${commit}` : null;
-}
-
 function VersionDiff({ label, group, navigate }: { label: string; group: any; navigate: (p: string) => void }) {
   const versions = group.versions;
   const [fromIdx, setFromIdx] = useState(0);
@@ -650,7 +614,7 @@ function VersionDiff({ label, group, navigate }: { label: string; group: any; na
         <Text type="supporting">
           {label}:{' '}
           {versions.map((v: any, i: number) => {
-            const url = v.commit ? commitUrl(v.source, v.commit) : null;
+            const url = commitUrl(v.source, v.commit);
             return (
               <span key={v.sha256}>
                 {i > 0 ? ' · ' : ''}{versionLabel(v)}

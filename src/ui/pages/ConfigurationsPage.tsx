@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
-import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
@@ -21,7 +20,7 @@ type Props = { navigate: (p: string) => void; groups: boolean };
 export default function ConfigurationsPage({ navigate, groups }: Props) {
   const { data, error, loading, reload } = usePolling(async () => {
     const [library, models] = await Promise.all([
-      apiGet<{ items: Definition[] }>('/api/configurations'),
+      groups ? { items: [] } : apiGet<{ items: Definition[] }>('/api/configurations'),
       apiGet<{ items: Group[] }>('/api/configuration-groups'),
     ]);
     return { library: library.items, groups: models.items };
@@ -85,7 +84,7 @@ export default function ConfigurationsPage({ navigate, groups }: Props) {
           );
         })}
       </VStack>}
-      <ConfirmDialog isOpen={Boolean(deleting)} title={'Delete ' + noun + '?'}
+      <ConfirmDialog isDestructive isOpen={Boolean(deleting)} title={'Delete ' + noun + '?'}
         body={groups ? 'Runs for “' + deleting?.name + '” will be archived. The configurations stay in your library.'
           : '“' + deleting?.name + '” will be removed from your library. Saved runs keep their snapshots.'}
         confirmLabel={'Delete ' + noun} onCancel={() => setDeleting(null)} onConfirm={remove} />

@@ -1,6 +1,8 @@
+import { observations } from './observations.mjs';
+import { MIN_REPEATS } from './winner.mjs';
 import {
-  canonicalStringify, exclusionReason, jobComboKey, jobNormalization, latestExecutions, median,
-  partitionArchivedJobs, rankComparison, sha256, skillVersionOrder, snapshotKeyOf,
+  canonicalStringify, comparisonScope, exclusionReason, jobComboKey, rankingExecutions, latestExecutions, median,
+  partitionArchivedJobs, rankComparison, matchSamples, isPlainPiSnapshot, sha256, skillVersionOrder, snapshotKeyOf,
   summarizeExecutions, versionedSkillVersions,
 } from './reports.mjs';
 
@@ -11,11 +13,19 @@ const DIFFICULTY_ORDER = ['Easy', 'Medium', 'Hard'];
 // includeContextFiles means false, absent skills means empty). Fill the
 // defaults before comparing or hashing manifests, so one frozen setup
 // stays one version across snapshot format changes.
-// One measured version = one preset setup under one model. Same skill
-// content on a different model is a different basis for comparison, so
-// provider/model are part of the version key everywhere it is computed.
-function snapshotVersionId(c, preset, skills) {
-  return sha256(canonicalStringify([preset, c.provider ?? '', c.modelId ?? '', normalizedManifest(c) ?? c.snapshotId, skills]));
+// One measured version = one preset with one skill/instructions
+// content. The version follows the skill files, the global instructions
+// file and the extension files (code, like skills); a model change or a
+// configuration change alone does not start a new version, because the
+// content under test is unchanged. Provider/model stay on the snapshot
+// for reporting and for the mixed-model ranking guard, but they are not
+// part of the version key.
+function snapshotVersionId(c, preset) {
+  const files = (list) => (list ?? []).map(f => [f.path, f.sha256])
+    .sort((a, b) => a[0].localeCompare(b[0]) || String(a[1]).localeCompare(String(b[1])));
+  return sha256(canonicalStringify([
+    preset, files(c.skills), files(c.extensions), c.globalInstructions?.sha256 ?? null,
+  ]));
 }
 
 function normalizedManifest(snapshot) {
@@ -69,7 +79,64 @@ function groupJobs(jobs, groups) {
   return collections;
 }
 
-function indexJobs(jobs, order) {
+// Canonical display numbers for preset versions: first appearance over
+// every visible job (any status). Result pools usually hold only a
+// subset of a preset's history (one group, one task set, finished jobs),
+// so numbering inside the pool relabels the same frozen setup at every
+// level (v5 on the group page, v2 in a running job's projection). One
+// global order keeps a version's number identical everywhere.
+function presetVersionOrder(jobs) {
+  const counts = new Map();
+  const order = new Map();
+  const sorted = [...(jobs ?? [])].sort((a, b) =>
+    String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))
+    || String(a.id ?? '').localeCompare(String(b.id ?? '')));
+  for (const job of sorted) {
+    if (!job.taskSetSnapshot) continue;
+    for (const c of job.configSnapshots ?? []) {
+      const preset = c.presetId || c.snapshotId;
+      const key = `${preset}|${snapshotVersionId(c, preset)}`;
+      if (!order.has(key)) {
+        const next = (counts.get(preset) ?? 0) + 1;
+        counts.set(preset, next);
+        order.set(key, next);
+      }
+    }
+  }
+  return order;
+}
+
+// Newest setup version per preset over every visible job, including
+// running ones whose measurements are not finished yet. The dashboard
+// shows it as a provisional newest sub-row so the latest version number
+// matches the running job's own report.
+function newestVersionMeta(jobs, order, presetOrder) {
+  const meta = new Map();
+  const sorted = [...(jobs ?? [])].sort((a, b) =>
+    String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))
+    || String(a.id ?? '').localeCompare(String(b.id ?? '')));
+  for (const job of sorted) {
+    if (!job.taskSetSnapshot) continue;
+    for (const c of job.configSnapshots ?? []) {
+      const preset = c.presetId || c.snapshotId;
+      const id = snapshotVersionId(c, preset);
+      const version = presetOrder?.get(`${preset}|${id}`);
+      if (version == null) continue;
+      const current = meta.get(preset);
+      if (!current || version > current.version) {
+        meta.set(preset, {
+          version, versionId: id, modelId: c.modelId ?? null,
+          skills: versionedSkillVersions(c, order),
+        });
+      }
+    }
+  }
+  return meta;
+}
+
+export { comparisonScope } from './reports.mjs';
+
+function indexJobs(jobs, order, presetOrder = null, scope = null) {
   const versions = new Map();
   const sets = new Map();
   const runs = [];
@@ -79,46 +146,53 @@ function indexJobs(jobs, order) {
     const setKey = sha256(snapshotKeyOf(snapshot));
     sets.set(setKey, { key: setKey, id: snapshot.taskSetId, name: snapshot.name });
     const items = new Map(snapshot.items.map(i => [i.ordinal, i]));
-    const normalized = jobNormalization(job);
-    const latest = latestExecutions(job.executions);
+    const latest = rankingExecutions(job.executions);
     const run = {
       id: job.id, setKey, name: snapshot.name, createdAt: job.createdAt, status: job.status,
+      sleepRetries: job.finalized || latest.some(e => ['planned','running'].includes(e.status)) ? [] :
+        latest.filter(e => e.environmentExclusion).map(e => ({
+          id: e.id, preset: job.configSnapshots.find(c => c.snapshotId === e.configSnapshotId)?.presetId,
+        })),
       planned: job.plannedCount, successful: latest.filter(e => e.status === 'succeeded').length, versions: [],
     };
     runs.unshift(run);
 
     for (const c of job.configSnapshots) {
+      if (scope && comparisonScope(c) !== scope) continue;
       const preset = c.presetId || c.snapshotId;
       if (!versions.has(preset)) versions.set(preset, new Map());
       const history = versions.get(preset);
-      const skills = (c.revisions ?? []).filter(r => r.path).map(r => [r.source, r.path, r.commit]);
-      const id = snapshotVersionId(c, preset, skills);
+      const id = snapshotVersionId(c, preset);
       if (!history.has(id)) {
         history.set(id, {
-          id, preset, version: history.size + 1, samples: [], skills: versionedSkillVersions(c, order),
+          id, preset, version: presetOrder?.get(`${preset}|${id}`) ?? history.size + 1, samples: [], skills: versionedSkillVersions(c, order),
           revisions: c.revisions?.map(r => ({ ...r })) ?? (c.packagesResolved ?? []).map(({ source, commit }) => ({ source, commit })),
           packages: (c.packagesResolved ?? []).map(p => ({ source: p.source, slug: p.slug, version: p.version, commit: p.commit })),
-          modelId: c.modelId, piVersion: c.piVersion, firstSeen: job.createdAt,
+          provider: c.provider, modelId: c.modelId,
+          models: (c.provider || c.modelId) ? [{ provider: c.provider ?? null, modelId: c.modelId ?? null }] : [],
+          isReference: isPlainPiSnapshot(c), piVersion: c.piVersion, firstSeen: job.createdAt,
           globalInstructions: c.globalInstructions ?? null,
         });
       }
       const version = history.get(id);
+      // One content version can be measured under several models; keep
+      // every provider/model pair so rows never claim a single wrong one.
+      if ((c.provider || c.modelId) && !version.models.some(m => m.provider === c.provider && m.modelId === c.modelId)) {
+        version.models.push({ provider: c.provider ?? null, modelId: c.modelId ?? null });
+      }
       if (c.revisions?.length) version.revisions = c.revisions.map(r => ({ ...r }));
       version.name = c.name;
       version.lastSeen = job.createdAt;
       run.versions.push(id);
-      const environment = sha256(canonicalStringify({
-        schema: c.schemaVersion, runner: c.runner, pi: c.piVersion, baseline: c.baseline,
-        limits: c.limits, environment: c.environment, network: c.networkPolicy,
-      }));
+      const environment = comparisonScope(c);
       for (const execution of latest.filter(e => e.configSnapshotId === c.snapshotId)) {
         const item = items.get(execution.taskOrdinal);
         const reason = !c.conditionManifest || !item?.sha256 ? 'incomplete'
-          : exclusionReason(execution, item) ?? (normalized.applied && !normalized.keptIds.has(execution.id) ? 'normalized' : null);
-        const slot = [environment, setKey, execution.taskOrdinal, execution.iteration].join('/');
+          : exclusionReason(execution, item);
+        const key = JSON.stringify([environment, c.provider, c.modelId, setKey, execution.taskOrdinal]);
         version.samples.push({
-          execution: { ...execution, jobId: job.id, taskOrdinal: setKey + '/' + execution.taskOrdinal },
-          setKey, slot, reason, item,
+          execution: { ...execution, jobId: job.id, taskOrdinal: key, modelKey: [c.provider, c.modelId] },
+          setKey, key, environment, modelId: c.modelId, reason, item,
         });
       }
     }
@@ -144,35 +218,37 @@ function indexJobs(jobs, order) {
   return { sets, runs, versions };
 }
 
-// Compare the same task × iteration, with the same multiplicity. Keep
-// co-run observations together before pairing independent reruns by date.
-function matchSamples(entries) {
-  const matched = entries.map(() => []);
-  const slots = entries.map(entry => {
-    const map = new Map();
-    for (const sample of entry.samples) {
-      if (sample.reason) continue;
-      if (!map.has(sample.slot)) map.set(sample.slot, []);
-      map.get(sample.slot).push(sample.execution);
+function ranking(entries, detail, live = false, allowPartial = true) {
+  // A third setup with no overlap must not erase existing comparisons.
+  // For uneven coverage use only real head-to-head matches and normalize
+  // by opponents played. Never award a trophy on a partial schedule.
+  if (allowPartial && entries.length > 2) {
+    const coverage = entries.map(e => new Set(e.samples.filter(s => !s.reason).map(s => s.key)));
+    const counts = new Map();
+    for (const keys of coverage) for (const k of keys) counts.set(k, (counts.get(k) ?? 0) + 1);
+    if ([...counts.values()].some(n => n >= 2 && n < entries.length)) {
+      const rows = entries.map(entry => ranking([entry], detail).rows[0]);
+      const matches = rows.map(() => []);
+      for (let i = 0; i < rows.length; i++) for (let j = i+1; j < rows.length; j++) {
+        const pair = ranking([entries[i], entries[j]], detail, live);
+        if (!pair.comparable) continue;
+        for (const index of [i,j]) {
+          const row = pair.rows.find(r => r.id === rows[index].id);
+          matches[index].push(row);
+          if (row.reference) Object.assign(rows[index], row);
+        }
+      }
+      rows.forEach((row,i) => {
+        if (!matches[i].length) { row.pending = true; return; }
+        const sum = key => matches[i].reduce((n,r) => n+r.record[key],0);
+        row.record = { wins: sum('wins'), draws: sum('draws'), losses: sum('losses') };
+        row.score = (row.record.losses + row.record.draws / 2) / matches[i].length;
+      });
+      rows.sort((a,b) => (a.score ?? Infinity) - (b.score ?? Infinity));
+      return { rows, comparable: rows.some(r => r.record), observationsOnly: true,
+        partial: true, winnerId: null, iterations: 0, matched: 0 };
     }
-    return map;
-  });
-
-  for (const key of slots[0]?.keys() ?? []) {
-    const batches = slots.map(s => s.get(key) ?? []);
-    const count = Math.min(...batches.map(batch => batch.length));
-    if (!count) continue;
-    const jobIds = batches.map(batch => new Set(batch.map(e => e.jobId)));
-    const common = new Set([...jobIds[0]].filter(id => jobIds.every(ids => ids.has(id))));
-    batches.forEach((batch, i) => {
-      batch.sort((a, b) => Number(common.has(b.jobId)) - Number(common.has(a.jobId)));
-      matched[i].push(...batch.slice(0, count));
-    });
   }
-  return matched;
-}
-
-function ranking(entries, detail) {
   const matched = matchSamples(entries);
   // Disjoint entries (versions that ran different task sets) match nothing.
   // Fall back to each entry's own eligible samples for display; the
@@ -191,6 +267,7 @@ function ranking(entries, detail) {
     }
     return {
       ...entry, snapshotId: entry.id, duration: summary.duration,
+      observations: observations(samples.map(s => s.execution)),
       available: samples.filter(s => !s.reason).length, successful: kept.length, excluded: samples.length - kept.length, exclusions,
       usage: summary.usage?.executions === kept.length ? summary.usage : null,
       cost: summary.cost?.executions === kept.length ? summary.cost : null,
@@ -201,17 +278,22 @@ function ranking(entries, detail) {
   });
 
   const iterations = rows.length ? Math.min(...rows.map(r => r.duration.distinctIterationCount)) : 0;
-  const comparable = !useOwnSamples && iterations >= 2 && rows.length > 1;
-  const hasTokens = rows.every(row => row.usage);
-  const comparison = rankComparison(hasTokens ? rows : rows.map(r => ({ ...r, usage: null })));
+  const mixedModels = useOwnSamples && new Set(rows.map(r => JSON.stringify([r.provider, r.modelId]))).size > 1;
+  const ready = entries.every(entry => !entry.provisional
+    || entry.samples.some(s => !s.reason && s.execution.jobId === entry.jobId));
+  const common = matched[0] ?? [];
+  const comparison = rankComparison(rows, entries, matched, ready && !mixedModels);
+  const comparable = rows.length > 1 && ['benchmark', 'preview'].includes(comparison.level);
   if (comparable) {
     for (const row of rows) row.score = comparison.scores[row.id];
-    rows.sort((a, b) => a.score - b.score || a.duration.median - b.duration.median);
+    rows.sort((a, b) => a.score - b.score);
   }
 
   return {
-    rows, iterations, comparable, matched: matched[0]?.length ?? 0,
-    winnerId: comparable ? comparison.winnerSnapshotId : null,
+    rows, iterations, comparable, mixedModels, matched: Math.min(...matched.map(batch => batch.length), common.length),
+    observationsOnly: comparison.level === 'preview',
+    leaderId: comparison.leaderSnapshotId, award: comparison.award,
+    winnerId: comparable && !live ? comparison.winnerSnapshotId : null,
   };
 }
 
@@ -222,16 +304,30 @@ function representativeFor(entries, detail) {
   const report = ranking(entries, detail);
   const coverage = v => v.samples.filter(s => !s.reason).length;
   const entryIterations = v => new Set(v.samples.filter(s => !s.reason).map(s => s.execution.iteration)).size;
-  // Prefer a version with at least two iterations: a one-iteration
-  // version would make the whole scope incomparable downstream.
-  const selected = report.comparable ? entries.find(v => v.id === report.rows[0].id)
-    : [...entries].sort((a, b) => (entryIterations(b) >= 2) - (entryIterations(a) >= 2)
-      || coverage(b) - coverage(a) || b.version - a.version)[0];
-  return { selected, report };
+  if (report.comparable) {
+    return { selected: entries.find(v => v.id === report.rows[0].id), report, pickedByPerformance: false };
+  }
+  // No head-to-head basis: still show the best version. Rank versions by
+  // their own-sample evidence in the usual criteria order (passes, usable,
+  // time, tokens, spread), preferring versions with at least two
+  // iterations, then widest coverage, then the newest version.
+  const rowById = new Map(report.rows.map(r => [r.id, r]));
+  const per = (v, pick, fallback) => { const x = pick(rowById.get(v.id)); return x == null ? fallback : x; };
+  const selected = [...entries].sort((a, b) =>
+    (entryIterations(b) >= 2) - (entryIterations(a) >= 2)
+    || per(b, r => r?.evidence?.passRate, -1) - per(a, r => r?.evidence?.passRate, -1)
+    || per(b, r => r?.evidence?.usableRate, -1) - per(a, r => r?.evidence?.usableRate, -1)
+    || per(a, r => r?.evidence?.medianTime, Infinity) - per(b, r => r?.evidence?.medianTime, Infinity)
+    || per(a, r => r?.evidence?.medianTokens, Infinity) - per(b, r => r?.evidence?.medianTokens, Infinity)
+    || per(a, r => r?.evidence?.spread, Infinity) - per(b, r => r?.evidence?.spread, Infinity)
+    || coverage(b) - coverage(a)
+    || b.version - a.version)[0];
+  return { selected, report, pickedByPerformance: true };
 }
 
-function compareScope(versions, detail, setKey = null, difficulty = null, difficultyOf = null) {
+function compareScope(versions, detail, setKey = null, difficulty = null, difficultyOf = null, newestMeta = null) {
   const representatives = [];
+  const versionEntries = new Map();
   for (const [preset, history] of versions) {
     const entries = [...history.values()].map(v => ({
       ...v,
@@ -239,7 +335,8 @@ function compareScope(versions, detail, setKey = null, difficulty = null, diffic
         && (!difficulty || difficultyOf?.(s.item.problemId) === difficulty)),
     })).filter(v => v.samples.length);
     if (!entries.length) continue;
-    const { selected, report } = representativeFor(entries, detail);
+    const { selected, report, pickedByPerformance } = representativeFor(entries, detail);
+    if (detail) versionEntries.set(preset, entries);
     // When the newest version is not the representative, carry it along as
     // a sub-row of the same configuration: its own median plus the median
     // difference against the representative on shared (matched) tests.
@@ -248,36 +345,91 @@ function compareScope(versions, detail, setKey = null, difficulty = null, diffic
     let newest = null;
     const newestEntry = [...entries].sort((a, b) => b.version - a.version)[0];
     if (detail && newestEntry.id !== selected.id) {
-      const pair = matchSamples([selected, newestEntry]);
-      const sharedExecutions = pair[0]?.length ?? 0;
+      const modelKeys = (e) => new Set((e.models?.length ? e.models : [{ provider: e.provider, modelId: e.modelId }])
+        .map(m => `${m.provider ?? ''}/${m.modelId ?? ''}`));
+      const newestKeys = modelKeys(newestEntry);
+      const sameModel = [...modelKeys(selected)].some(k => newestKeys.has(k));
+      const pair = sameModel ? matchSamples([selected, newestEntry]) : [];
+      const sharedExecutions = pair.length ? Math.min(...pair.map(batch => batch.length)) : 0;
       const repMedian = sharedExecutions ? median(pair[0].map(e => e.durationMs)) : null;
       const newMedian = sharedExecutions ? median(pair[1].map(e => e.durationMs)) : null;
       const solo = ranking([newestEntry], detail).rows[0];
       newest = {
         version: newestEntry.version, versionId: newestEntry.id, modelId: newestEntry.modelId ?? null,
+        skills: newestEntry.skills ?? [],
         duration: solo.duration, sharedExecutions,
         deltaPct: repMedian && newMedian != null ? Math.round((newMedian / repMedian - 1) * 1000) / 10 : null,
       };
     }
+    // A newer setup exists only in running or queued jobs: show it as a
+    // provisional newest (overall scope only) with no finished duration.
+    const meta = !setKey && !difficulty ? newestMeta?.get(preset) : null;
+    if (detail && meta && meta.versionId !== selected.id && meta.version > (newestEntry?.version ?? 0)) {
+      newest = {
+        version: meta.version, versionId: meta.versionId, modelId: meta.modelId ?? null,
+        skills: meta.skills ?? [], duration: { median: null }, sharedExecutions: 0, deltaPct: null, provisional: true,
+      };
+    }
     representatives.push({
       ...selected, id: preset, name: entries.reduce((a, b) => a.lastSeen > b.lastSeen ? a : b).name, versionId: selected.id,
-      selection: entries.length === 1 ? 'only' : report.winnerId ? 'best' : report.comparable ? 'tie' : 'coverage',
+      // The row ranks the selected (best) version only: its label, models
+      // and measurements all come from that one version.
+      samples: [...selected.samples], versionCount: entries.length,
+      models: selected.models ?? [],
+      selection: entries.length === 1 ? 'only' : report.leaderId ? 'best' : report.comparable ? 'tie' : pickedByPerformance ? 'best' : 'coverage',
       versions: detail ? report : undefined,
       newest: newest ?? undefined,
     });
   }
+  const plain = representatives.find(entry => entry.isReference);
+  if (detail && plain) {
+    for (const row of representatives) {
+      const entries = versionEntries.get(row.id);
+      if (entries.some(entry => entry.isReference)) continue;
+      attachVersionReference(row.versions, entries, plain);
+    }
+  }
   return ranking(representatives, detail);
 }
 
-export function dashboardResults(jobs, groups, key = null, difficultyOf = null) {
+// Plain Pi supplies the baseline only. Its presence must not change which
+// versions win or the executions used for the displayed rates and spread.
+function attachVersionReference(report, entries, plain) {
+  if (!report.matched) {
+    for (const entry of entries) {
+      const pair = ranking([plain, entry], true);
+      const row = report.rows.find(r => r.id === entry.id);
+      if (pair.comparable) row.reference = pair.rows.find(r => r.id === entry.id).reference;
+    }
+    return;
+  }
+  const comparison = ranking([plain, ...entries], true, false, false);
+  if (!comparison.comparable) return;
+
+  const byId = new Map(comparison.rows.map(row => [row.id, row]));
+  for (const version of report.rows) {
+    const paired = byId.get(version.id);
+    const ids = new Set(paired.executionIds);
+    if (version.executionIds.some(id => !ids.has(id))) continue;
+    if (version.evidence.trials !== paired.evidence.trials
+      || version.evidence.passRate !== paired.evidence.passRate
+      || version.evidence.usableRate !== paired.evidence.usableRate) continue;
+    version.reference = paired.reference;
+  }
+}
+
+export function dashboardResults(jobs, groups, key = null, difficultyOf = null, planScope = comparisonScope) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
-  const order = skillVersionOrder(visible);
+  const allVisible = partitionArchivedJobs(jobs).visible;
+  const order = skillVersionOrder(allVisible);
+  const presetOrder = presetVersionOrder(allVisible);
+  const newestMeta = newestVersionMeta(allVisible, order, presetOrder);
   const reports = [];
   for (const [id, collection] of groupJobs(visible, groups)) {
     if (key && key !== id) continue;
     const { group, jobs: members } = collection;
     members.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    const { versions, sets, runs } = indexJobs(members, order);
+    const { versions, sets, runs } = indexJobs(members, order, presetOrder);
     const difficultyValues = difficultyOf
       ? [...new Set([...versions.values()].flatMap(h => [...h.values()])
         .flatMap(e => e.samples.map(s => difficultyOf(s.item.problemId))).filter(Boolean))]
@@ -298,15 +450,35 @@ export function dashboardResults(jobs, groups, key = null, difficultyOf = null) 
         })
         .filter(d => d.report.rows.length)
       : undefined;
+    // The header names the models actually measured in this group, not
+    // the group's configured model (runs may use a per-run override).
+    const measuredModels = [];
+    for (const job of members) {
+      for (const c of job.configSnapshots ?? []) {
+        if (c.modelId && !measuredModels.includes(c.modelId)) measuredModels.push(c.modelId);
+      }
+    }
     reports.push({
       id, groupId: group?.id ?? null, name: group?.name ?? runs[0]?.name ?? 'Ungrouped',
-      modelId: group?.modelId ?? members.at(-1)?.configSnapshots[0]?.modelId,
+      modelId: measuredModels.join(' · ') || group?.modelId || members.at(-1)?.configSnapshots[0]?.modelId,
       createdAt: runs[0]?.createdAt ?? null, runCount: runs.length, setCount: sets.size,
       memberCount: group?.members.filter(m => m.active !== false).length ?? versions.size,
-      overall: compareScope(versions, Boolean(key)),
+      byModel: key && measuredModels.length > 1 ? measuredModels.map(modelId => ({
+        modelId, report: compareScope(new Map([...versions].map(([preset, history]) => [preset,
+          new Map([...history].map(([id,v]) => [id, { ...v, modelId, models: v.models.filter(m => m.modelId === modelId),
+            samples: v.samples.filter(s => s.modelId === modelId) }]))])), true),
+      })) : [],
+      overall: compareScope(versions, Boolean(key), null, null, null, newestMeta),
       runs: key ? runs : undefined,
       taskSets: key ? [...sets.values()].reverse().map(set => ({
-        ...set, report: compareScope(versions, true, set.key),
+        ...set,
+        scopes: [...new Map(members.filter(job => sha256(snapshotKeyOf(job.taskSetSnapshot)) === set.key)
+          .flatMap(job => job.configSnapshots.map(c => [planScope(c), { id: planScope(c), model: c.modelId }]))).values()],
+        modelIds: [...new Set(members
+          .filter(job => sha256(snapshotKeyOf(job.taskSetSnapshot)) === set.key)
+          .flatMap(job => (job.configSnapshots ?? []).map(c => c.modelId))
+          .filter(Boolean))],
+        report: compareScope(versions, true, set.key),
       })) : undefined,
       difficulties,
     });
@@ -321,8 +493,10 @@ export function dashboardResults(jobs, groups, key = null, difficultyOf = null) 
 // rule as elsewhere (at least two shared iterations).
 export function taskResults(jobs, groups) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
-  const order = skillVersionOrder(visible);
-  const { versions, sets } = indexJobs(visible, order);
+  const allVisible = partitionArchivedJobs(jobs).visible;
+  const order = skillVersionOrder(allVisible);
+  const presetOrder = presetVersionOrder(allVisible);
+  const { versions, sets } = indexJobs(visible, order, presetOrder);
   const groupNameByPreset = new Map((groups ?? []).flatMap(g => (g.members ?? []).map(m => [m.id, g.name])));
   const tasks = new Map();
 
@@ -381,11 +555,13 @@ export function taskResults(jobs, groups) {
 // last and clearly worse are marked outdated so the UI can skip them.
 export function equalizationPlan(jobs, groups, groupId, presetId) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
-  const order = skillVersionOrder(visible);
+  const allVisible = partitionArchivedJobs(jobs).visible;
+  const order = skillVersionOrder(allVisible);
+  const presetOrder = presetVersionOrder(allVisible);
   const collection = groupJobs(visible, groups).get(groupId);
   if (!collection) return { entries: [] };
   const members = [...collection.jobs].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const { versions, sets } = indexJobs(members, order);
+  const { versions, sets } = indexJobs(members, order, presetOrder);
   const history = versions.get(presetId);
   if (!history) return { entries: [] };
 
@@ -457,27 +633,21 @@ export function equalizationPlan(jobs, groups, groupId, presetId) {
   };
 }
 
-// Group-level equalization basis: per task set, the (task, iteration)
-// slots the configurations' representative versions (the versions entering
-// the overall comparison) measured successfully. An entry lists, per
-// preset, the slots its newest version lacks against that basis, so a new
-// version can be brought up to speed and compared with the rest.
+// Use all observed eligible slots in the same environment. A faster
+// one-round version must not shrink the target for its own comparison.
 export function groupEqualizationPlan(jobs, groups, groupId) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
-  const order = skillVersionOrder(visible);
+  const allVisible = partitionArchivedJobs(jobs).visible;
+  const order = skillVersionOrder(allVisible);
+  const presetOrder = presetVersionOrder(allVisible);
   const collection = groupJobs(visible, groups).get(groupId);
   if (!collection) return { entries: [] };
   const members = [...collection.jobs].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const { versions, sets } = indexJobs(members, order);
+  const { versions, sets } = indexJobs(members, order, presetOrder);
 
-  const slotsBySet = entry => {
-    const bySet = new Map();
-    for (const sample of entry.samples) {
-      if (sample.reason) continue;
-      if (!bySet.has(sample.setKey)) bySet.set(sample.setKey, new Set());
-      bySet.get(sample.setKey).add(sample.item.ordinal + '|' + sample.execution.iteration);
-    }
-    return bySet;
+  const addSlot = (bySet, sample) => {
+    if (!bySet.has(sample.setKey)) bySet.set(sample.setKey, new Set());
+    bySet.get(sample.setKey).add(sample.item.ordinal + '|' + sample.execution.iteration);
   };
 
   const basis = new Map();
@@ -485,18 +655,24 @@ export function groupEqualizationPlan(jobs, groups, groupId) {
   for (const [preset, history] of versions) {
     const entries = [...history.values()].filter(v => v.samples.length);
     if (!entries.length) continue;
-    const { selected } = representativeFor(entries, true);
-    for (const [setKey, slots] of slotsBySet(selected)) {
-      if (!basis.has(setKey)) basis.set(setKey, new Set());
-      for (const slot of slots) basis.get(setKey).add(slot);
+    for (const entry of entries) {
+      for (const sample of entry.samples) {
+        if (sample.reason) continue;
+        if (!basis.has(sample.environment)) basis.set(sample.environment, new Map());
+        addSlot(basis.get(sample.environment), sample);
+      }
     }
     newestByPreset.set(preset, [...entries].sort((a, b) => b.version - a.version)[0]);
   }
 
   const entries = [];
   for (const [preset, newest] of newestByPreset) {
-    const have = slotsBySet(newest);
-    for (const [setKey, slots] of basis) {
+    const environment = newest.samples.at(-1).environment;
+    const have = new Map();
+    for (const sample of newest.samples) {
+      if (!sample.reason && sample.environment === environment) addSlot(have, sample);
+    }
+    for (const [setKey, slots] of basis.get(environment) ?? []) {
       const present = have.get(setKey) ?? new Set();
       const missing = [...slots].filter(slot => !present.has(slot))
         .map(slot => { const [ordinal, iteration] = slot.split('|').map(Number); return { ordinal, iteration }; })
@@ -527,19 +703,33 @@ export function firstIterationPerTask(missing) {
     .sort((a, b) => a.ordinal - b.ordinal);
 }
 
-// Minimum comparison basis. Instead of filling every missing slot in
-// every task set, pick the one task set where the basis is already
-// strongest, take its core tasks (measured with two iterations by at
-// least one version), and list only the iteration 1/2 slots each version
-// still lacks there. Filling exactly those gives every version shared
-// measurements in that set with the fewest possible executions. A
-// configuration without measurements yet borrows the group's basis and
-// reports every core slot as missing (unmeasured), so it can join here.
+// Old snapshots remain available as templates for new runs. Only current
+// measurements can fill the equal-budget plan. Never rewrite reporting data.
+export function planningJobs(jobs, limitsFor) {
+  return jobs.map(job => {
+    const legacy = new Set(job.configSnapshots.filter(c => c.runner === 'host-pi-rpc' && !c.limits?.schedule).map(c => c.snapshotId));
+    if (!legacy.size) return job;
+    return {
+      ...job,
+      configSnapshots: job.configSnapshots.map(c => legacy.has(c.snapshotId) ? { ...c, limits: limitsFor(c) } : c),
+      executions: job.executions.map(e => legacy.has(e.configSnapshotId) ? { ...e, legacySchedule: true } : e),
+    };
+  });
+}
+
+// Iteration numbering restarts for each job. Count each successful
+// slot once after retry reduction, even when several jobs use round 1.
 function eligibleSlots(entry, setKey) {
   const slots = new Set();
   for (const sample of entry.samples) {
     if (sample.reason || sample.setKey !== setKey) continue;
-    slots.add(sample.item.ordinal + '|' + sample.execution.iteration);
+    if (sample.execution.legacySchedule) continue;
+    const check = sample.execution.qualityStats?.verification;
+    if (check && check.status !== 'passed') continue;
+    const ordinal = sample.item.ordinal;
+    let iteration = sample.execution.iteration;
+    while (slots.has(ordinal + '|' + iteration)) iteration++;
+    slots.add(ordinal + '|' + iteration);
   }
   return slots;
 }
@@ -575,52 +765,46 @@ function choosePrimarySet(entries) {
   return best?.setKey ?? null;
 }
 
-function coreOrdinals(entries, setKey, fallbackOrdinals) {
-  const withTwo = new Set();
-  const withAny = new Set();
-  for (const entry of entries) {
-    const iterationsByTask = new Map();
-    for (const sample of entry.samples) {
-      if (sample.reason || sample.setKey !== setKey) continue;
-      if (!iterationsByTask.has(sample.item.ordinal)) iterationsByTask.set(sample.item.ordinal, new Set());
-      iterationsByTask.get(sample.item.ordinal).add(sample.execution.iteration);
+function coverageTargets(versions, setKey, fallback) {
+  const targets = new Map(fallback.map(ordinal => [ordinal, MIN_REPEATS]));
+  for (const history of versions.values()) for (const entry of history.values()) {
+    const counts = new Map();
+    for (const slot of eligibleSlots(entry, setKey)) {
+      const ordinal = Number(slot.split('|')[0]);
+      counts.set(ordinal, (counts.get(ordinal) ?? 0) + 1);
     }
-    for (const [ordinal, iterations] of iterationsByTask) {
-      withAny.add(ordinal);
-      if (iterations.size >= 2) withTwo.add(ordinal);
-    }
+    for (const [ordinal,n] of counts) targets.set(ordinal, Math.max(targets.get(ordinal) ?? MIN_REPEATS, n));
   }
-  const core = withTwo.size ? withTwo : withAny;
-  return [...(core.size ? core : new Set(fallbackOrdinals))].sort((a, b) => a - b);
+  return targets;
 }
 
-function minimumForEntry(entry, setKey, core) {
+function minimumForEntry(entry, setKey, targets) {
   const have = eligibleSlots(entry, setKey);
   const missing = [];
   let coveredTasks = 0;
-  for (const ordinal of core) {
-    const hasBoth = have.has(ordinal + '|1') && have.has(ordinal + '|2');
-    if (hasBoth) coveredTasks += 1;
-    for (const iteration of [1, 2]) {
+  for (const [ordinal, target] of targets) {
+    const before = missing.length;
+    const count = [...have].filter(slot => slot.startsWith(ordinal + '|')).length;
+    for (let iteration = 1; iteration <= target && missing.length - before < target - count; iteration++) {
       if (!have.has(ordinal + '|' + iteration)) missing.push({ ordinal, iteration });
     }
+    if (before === missing.length) coveredTasks++;
   }
   return {
     missing,
     missingCount: missing.length,
     coveredTasks,
-    coveragePct: core.length ? Math.round(100 * coveredTasks / core.length) : 100,
+    coveragePct: targets.size ? Math.round(100 * coveredTasks / targets.size) : 100,
   };
 }
 
 const pendingJobStatuses = new Set(['waiting', 'running']);
-const pendingExecutionStatuses = new Set(['planned', 'pending', 'running']);
 
 // Slots that queued or running jobs will fill in one task set, keyed by
 // preset and frozen version. Basis plans only count finished jobs, so
 // without this a configuration whose fix is already queued looks unfixed
 // and invites a duplicate run.
-export function pendingCoverage(jobs, groups, groupId, setKey) {
+export function pendingCoverage(jobs, groups, groupId, setKey, scope = null) {
   const byPreset = new Map();
   const pendingJobs = partitionArchivedJobs(jobs).visible
     .filter(job => pendingJobStatuses.has(job.status) && job.taskSetSnapshot);
@@ -628,18 +812,18 @@ export function pendingCoverage(jobs, groups, groupId, setKey) {
   if (!collection) return byPreset;
   for (const job of collection.jobs) {
     if (sha256(snapshotKeyOf(job.taskSetSnapshot)) !== setKey) continue;
-    const planned = latestExecutions(job.executions ?? []).filter(e => pendingExecutionStatuses.has(e.status));
+    const planned = latestExecutions(job.executions ?? []);
     if (!planned.length) continue;
     for (const c of job.configSnapshots ?? []) {
       const preset = c.presetId || c.snapshotId;
-      const skills = (c.revisions ?? []).filter(r => r.path).map(r => [r.source, r.path, r.commit]);
-      const versionId = snapshotVersionId(c, preset, skills);
+      if (scope && comparisonScope(c) !== scope) continue;
+      const versionId = snapshotVersionId(c, preset);
       if (!byPreset.has(preset)) byPreset.set(preset, new Map());
       const byVersion = byPreset.get(preset);
       if (!byVersion.has(versionId)) byVersion.set(versionId, { slots: new Set(), jobIds: new Set() });
       const coverage = byVersion.get(versionId);
       for (const e of planned.filter(x => x.configSnapshotId === c.snapshotId)) {
-        coverage.slots.add(e.taskOrdinal + '|' + e.iteration);
+        coverage.slots.add(e.taskOrdinal + '|' + job.id + '|' + e.iteration + '|' + c.snapshotId);
         coverage.jobIds.add(job.id);
       }
     }
@@ -665,17 +849,34 @@ export function pendingForVersion(coverage, presetId, versionId) {
   return { slots, jobIds: [...jobIds] };
 }
 
+// Job-local round numbers can overlap. Reserve one gap per queued slot,
+// including completed attempts until the active job enters the results.
+export function remainingSlots(missing, slots) {
+  const counts = new Map();
+  for (const slot of slots) {
+    const ordinal = Number(slot.split('|')[0]);
+    counts.set(ordinal, (counts.get(ordinal) ?? 0) + 1);
+  }
+  return missing.filter(({ ordinal }) => {
+    const count = counts.get(ordinal) ?? 0;
+    if (!count) return true;
+    counts.set(ordinal, count - 1);
+    return false;
+  });
+}
+
 function pendingFields(entry, coverage) {
   const { slots, jobIds } = pendingForVersion(coverage, entry.presetId, entry.versionId);
-  const pendingCount = entry.missing.filter(m => slots.has(m.ordinal + '|' + m.iteration)).length;
+  const pendingCount = entry.missing.length - remainingSlots(entry.missing, slots).length;
   return { pendingCount, pendingJobIds: pendingCount ? jobIds : [] };
 }
 
 function primarySetInfo(members, sets, setKey, core) {
   const set = sets.get(setKey);
   return {
-    setKey, setId: set?.id ?? null, setName: set?.name ?? null, taskCount: core.length,
-    coreOrdinals: [...core].sort((a, b) => a - b),
+    equalBudgetsOnly: members.some(job => sha256(snapshotKeyOf(job.taskSetSnapshot)) === setKey && job.executions.some(e => e.legacySchedule)),
+    setKey, setId: set?.id ?? null, setName: set?.name ?? null, taskCount: core.size, targets: Object.fromEntries(core),
+    coreOrdinals: [...core.keys()].sort((a, b) => a - b),
   };
 }
 
@@ -697,17 +898,20 @@ function fallbackOrdinalsFor(jobs, primaryKey) {
     .flatMap(j => j.taskSetSnapshot.items.map(i => i.ordinal));
 }
 
-export function minimumBasisPlan(jobs, groups, groupId, presetId) {
+export function minimumBasisPlan(jobs, groups, groupId, presetId, setKey = null, scope = null) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
-  const order = skillVersionOrder(visible);
+  const allVisible = partitionArchivedJobs(jobs).visible;
+  const order = skillVersionOrder(allVisible);
+  const presetOrder = presetVersionOrder(allVisible);
   const collection = groupJobs(visible, groups).get(groupId);
   if (!collection) return { primarySet: null, versions: [], newestVersion: null };
   const members = [...collection.jobs].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const { versions, sets } = indexJobs(members, order);
+  const { versions, sets } = indexJobs(members, order, presetOrder, scope);
   const history = versions.get(presetId);
   const entries = history ? [...history.values()].filter(v => v.samples.length) : [];
   const newest = [...entries].sort((a, b) => b.version - a.version)[0] ?? null;
-  let primaryKey = entries.length ? choosePrimarySet(entries) : null;
+  if (setKey && !sets.has(setKey)) return { primarySet: null, versions: [], newestVersion: null };
+  let primaryKey = setKey ?? (entries.length ? choosePrimarySet(entries) : null);
   let basisEntries = entries;
   if (!primaryKey) {
     // No eligible measurements for this configuration yet (for example a
@@ -718,17 +922,18 @@ export function minimumBasisPlan(jobs, groups, groupId, presetId) {
   }
   if (!primaryKey) return { primarySet: null, versions: [], newestVersion: newest?.version ?? null };
   const fallbackOrdinals = fallbackOrdinalsFor(members, primaryKey);
-  const core = coreOrdinals(basisEntries, primaryKey, fallbackOrdinals);
-  const coverage = pendingCoverage(jobs, groups, groupId, primaryKey);
+  const core = coverageTargets(versions, primaryKey, fallbackOrdinals);
+  const coverage = pendingCoverage(jobs, groups, groupId, primaryKey, scope);
   if (!entries.length) {
     const member = collection.group?.members.find(m => m.id === presetId && m.active !== false);
-    if (!member) return { primarySet: null, versions: [], newestVersion: null };
+    if (!member || (scope && history == null && members.some(j => j.configSnapshots.some(c => c.presetId === presetId)))) return { primarySet: null, versions: [], newestVersion: null };
     const base = minimumForEntry({ samples: [] }, primaryKey, core);
     return {
       primarySet: primarySetInfo(members, sets, primaryKey, core),
       newestVersion: 1,
       versions: [{
         versionId: null, version: 1, isNewest: true, isRepresentative: true, unmeasured: true,
+        provider: member.provider ?? null, modelId: member.modelId ?? null,
         ...base,
         ...pendingFields({ presetId, versionId: null, missing: base.missing }, coverage),
       }],
@@ -743,7 +948,8 @@ export function minimumBasisPlan(jobs, groups, groupId, presetId) {
       return {
         versionId: entry.id,
         version: entry.version,
-        modelId: entry.modelId ?? null,
+        provider: entry.provider ?? null, modelId: entry.modelId ?? null,
+        revisions: entry.revisions ?? [], packages: entry.packages ?? [], globalInstructions: entry.globalInstructions ?? null,
         isNewest: entry.id === newest?.id,
         isRepresentative: entry.id === representative?.id,
         ...base,
@@ -753,20 +959,25 @@ export function minimumBasisPlan(jobs, groups, groupId, presetId) {
   };
 }
 
-export function groupMinimumBasisPlan(jobs, groups, groupId) {
+export function groupMinimumBasisPlan(jobs, groups, groupId, setKey = null, scope = null) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
-  const order = skillVersionOrder(visible);
+  const allVisible = partitionArchivedJobs(jobs).visible;
+  const order = skillVersionOrder(allVisible);
+  const presetOrder = presetVersionOrder(allVisible);
   const collection = groupJobs(visible, groups).get(groupId);
   if (!collection) return { primarySet: null, presets: [] };
   const members = [...collection.jobs].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const { versions, sets } = indexJobs(members, order);
+  const { versions, sets } = indexJobs(members, order, presetOrder, scope);
 
   const { representatives, newestByPreset } = groupBasisEntries(versions);
-  const primaryKey = representatives.length ? choosePrimarySet(representatives) : null;
-  if (!primaryKey) return { primarySet: null, presets: [] };
+  // A forced setKey (the By task set view) equalizes in that task set
+  // instead of the strongest one; core tasks still come from whoever
+  // measured there, falling back to the set's full task list.
+  const primaryKey = setKey ?? (representatives.length ? choosePrimarySet(representatives) : null);
+  if (!primaryKey || !sets.has(primaryKey)) return { primarySet: null, presets: [] };
   const fallbackOrdinals = fallbackOrdinalsFor(members, primaryKey);
-  const core = coreOrdinals(representatives, primaryKey, fallbackOrdinals);
-  const coverage = pendingCoverage(jobs, groups, groupId, primaryKey);
+  const core = coverageTargets(versions, primaryKey, fallbackOrdinals);
+  const coverage = pendingCoverage(jobs, groups, groupId, primaryKey, scope);
 
   const presets = [...newestByPreset.entries()].map(([preset, newest]) => {
     const base = minimumForEntry(newest, primaryKey, core);
@@ -775,7 +986,7 @@ export function groupMinimumBasisPlan(jobs, groups, groupId) {
       presetName: newest.name,
       versionId: newest.id,
       version: newest.version,
-      modelId: newest.modelId ?? null,
+      provider: newest.provider ?? null, modelId: newest.modelId ?? null,
       globalInstructions: newest.globalInstructions ?? null,
       isRepresentative: representatives.some(r => r.id === newest.id),
       revisions: newest.revisions ?? [],
@@ -789,6 +1000,7 @@ export function groupMinimumBasisPlan(jobs, groups, groupId) {
   const seen = new Set(presets.map(p => p.presetId));
   for (const member of collection.group?.members ?? []) {
     if (member.active === false || seen.has(member.id)) continue;
+    if (scope && members.some(j => j.configSnapshots.some(c => c.presetId === member.id))) continue;
     seen.add(member.id);
     const base = minimumForEntry({ samples: [] }, primaryKey, core);
     presets.push({
@@ -796,6 +1008,7 @@ export function groupMinimumBasisPlan(jobs, groups, groupId) {
       presetName: member.name,
       versionId: null,
       version: 1,
+      provider: member.provider ?? null, modelId: member.modelId ?? null,
       isRepresentative: false,
       unmeasured: true,
       ...base,
@@ -814,103 +1027,71 @@ export function groupMinimumBasisPlan(jobs, groups, groupId) {
 // finished samples with this run's samples and replaces the solid row;
 // a new version runs alongside its preset's representative.
 export function projectedComparison(jobs, groups, groupId, jobId) {
-  const job = (jobs ?? []).find(j => j.id === jobId && j.taskSetSnapshot);
-  if (!job || !groupId) return null;
+  const job = jobs.find(j => j.id === jobId && j.taskSetSnapshot);
+  if (!job) return null;
   const setKey = sha256(snapshotKeyOf(job.taskSetSnapshot));
-  const visible = partitionArchivedJobs(jobs).visible.filter(j => finished.has(j.status) && j.taskSetSnapshot);
+  const visible = partitionArchivedJobs(jobs).visible;
   const order = skillVersionOrder(visible);
-  const collection = groupJobs(visible, groups).get(groupId);
-  const members = collection
-    ? [...collection.jobs]
-      .filter(j => sha256(snapshotKeyOf(j.taskSetSnapshot)) === setKey)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-    : [];
-  const { versions } = indexJobs(members, order);
-
-  const solidByPreset = new Map();
-  for (const [preset, history] of versions) {
-    const entries = [...history.values()]
-      .map(v => ({ ...v, samples: v.samples.filter(s => s.setKey === setKey) }))
-      .filter(v => v.samples.length);
-    if (!entries.length) continue;
-    const { selected } = representativeFor(entries, false);
-    solidByPreset.set(preset, {
-      ...selected, id: preset,
-      name: entries.reduce((a, b) => a.lastSeen > b.lastSeen ? a : b).name,
-      versionId: selected.id,
-    });
-  }
-
-  const items = new Map(job.taskSetSnapshot.items.map(i => [i.ordinal, i]));
-  const latest = latestExecutions(job.executions ?? []);
-  const provisionalByPreset = new Map();
-  for (const c of job.configSnapshots ?? []) {
-    const preset = c.presetId || c.snapshotId;
-    const skills = (c.revisions ?? []).filter(r => r.path).map(r => [r.source, r.path, r.commit]);
-    const versionId = snapshotVersionId(c, preset, skills);
-    const history = versions.get(preset);
-    const existing = history?.get(versionId);
-    const environment = sha256(canonicalStringify({
-      schema: c.schemaVersion, runner: c.runner, pi: c.piVersion, baseline: c.baseline,
-      limits: c.limits, environment: c.environment, network: c.networkPolicy,
-    }));
-    const runSamples = latest.filter(e => e.configSnapshotId === c.snapshotId).map(e => {
-      const item = items.get(e.taskOrdinal);
-      const reason = !c.conditionManifest || !item?.sha256 ? 'incomplete' : exclusionReason(e, item);
-      return {
-        execution: { ...e, jobId: job.id, taskOrdinal: setKey + '/' + e.taskOrdinal },
-        setKey, slot: [environment, setKey, e.taskOrdinal, e.iteration].join('/'), reason, item,
-      };
-    });
-    provisionalByPreset.set(preset, {
-      id: 'provisional:' + c.snapshotId, preset, name: c.name,
-      versionId,
-      version: existing?.version ?? (history ? Math.max(0, ...[...history.values()].map(v => v.version)) + 1 : 1),
-      revisions: c.revisions?.map(r => ({ ...r })) ?? [],
-      packages: (c.packagesResolved ?? []).map(p => ({ source: p.source, slug: p.slug, version: p.version, commit: p.commit })),
-      skills: versionedSkillVersions(c, order),
-      samples: existing ? [...existing.samples.filter(s => s.setKey === setKey), ...runSamples] : runSamples,
-      provisional: true, jobId: job.id,
-    });
-  }
-
+  const presetOrder = presetVersionOrder(visible);
+  const finishedJobs = visible.filter(j => finished.has(j.status) && j.taskSetSnapshot);
+  const collection = groupId && groupJobs(finishedJobs, groups).get(groupId);
+  const members = (collection?.jobs ?? [])
+    .filter(j => sha256(snapshotKeyOf(j.taskSetSnapshot)) === setKey)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  const { versions } = indexJobs(members, order, presetOrder);
+  const current = indexJobs([job], order, presetOrder);
   const entries = [];
-  for (const [preset, solid] of solidByPreset) {
-    const prov = provisionalByPreset.get(preset);
-    if (prov && prov.versionId === solid.versionId) {
-      entries.push(prov);
-      provisionalByPreset.delete(preset);
-    } else {
-      entries.push(solid);
+
+  for (const [preset, history] of versions) {
+    const compatible = [...history.values()].filter(v => v.samples.length && job.configSnapshots.some(
+      c => (v.models?.length ? v.models : [{ provider: v.provider, modelId: v.modelId }])
+        .some(m => m.provider === c.provider && m.modelId === c.modelId)));
+    if (!compatible.length) continue;
+    const { selected } = representativeFor(compatible, false);
+    if (current.versions.get(preset)?.has(selected.id)) continue;
+    entries.push({ ...selected, id: preset, versionId: selected.id });
+  }
+
+  for (const [preset, history] of current.versions) {
+    for (const version of history.values()) {
+      const previous = versions.get(preset)?.get(version.id);
+      entries.push({
+        ...version, id: 'provisional:' + version.id, versionId: version.id,
+        samples: [...version.samples, ...(previous?.samples ?? [])],
+        provisional: true, jobId: job.id,
+      });
     }
   }
-  entries.push(...provisionalByPreset.values());
   if (!entries.length) return null;
 
-  const report = ranking(entries, false);
-  const rows = report.rows;
-  const hasTokens = rows.every(r => r.usage);
-  const comparison = rankComparison(hasTokens ? rows : rows.map(r => ({ ...r, usage: null })));
-  const sorted = [...rows].sort((a, b) =>
-    (comparison.scores[a.id] ?? Number.POSITIVE_INFINITY) - (comparison.scores[b.id] ?? Number.POSITIVE_INFINITY)
-    || (a.duration.median ?? Number.POSITIVE_INFINITY) - (b.duration.median ?? Number.POSITIVE_INFINITY));
-  sorted.forEach((row, i) => { row.place = i + 1; row.score = comparison.scores[row.id] ?? null; });
+  // A queued setup cannot take a place or remove the comparisons already
+  // supported by measured rows. Re-evaluate membership on every poll.
+  const measured = [], pending = [];
+  for (const entry of entries) {
+    const liveSample = entry.samples.some(s => !s.reason && s.execution.jobId === job.id);
+    const eligible = entry.samples.some(s => !s.reason);
+    if (eligible && (!entry.provisional || liveSample)) measured.push(entry);
+    else pending.push(entry);
+  }
+
+  const report = ranking(measured, false, true);
+  if (report.comparable) {
+    for (const row of report.rows) row.place = 1 + report.rows.findIndex(other => other.score === row.score);
+  }
+  for (const entry of pending) {
+    const [row] = ranking([entry], false).rows;
+    report.rows.push({ ...row, pending: true });
+  }
 
   return {
-    groupId, setKey, setName: job.taskSetSnapshot.name, taskCount: job.taskSetSnapshot.items.length,
-    rows: sorted, winnerId: null, comparable: false,
-    iterations: report.iterations, matched: report.matched,
-    job: {
-      id: job.id, status: job.status,
-      succeeded: latest.filter(e => e.status === 'succeeded').length,
-      planned: job.plannedCount ?? latest.length,
-    },
+    ...report, groupId, setKey, setName: job.taskSetSnapshot.name, taskCount: job.taskSetSnapshot.items.length,
+    job: { id: job.id, status: job.status, succeeded: current.runs[0].successful, planned: job.plannedCount ?? latestExecutions(job.executions).length },
   };
 }
 
 // The frozen snapshot behind one preset version, plus the task-set
 // snapshot (full item list) of the task set identified by setKey.
-export function versionSource(jobs, groups, groupId, presetId, versionId, setKey) {
+export function versionSource(jobs, groups, groupId, presetId, versionId, setKey, scope = null) {
   const visible = partitionArchivedJobs(jobs).visible.filter(job => finished.has(job.status) && job.taskSetSnapshot);
   const collection = groupJobs(visible, groups).get(groupId);
   if (!collection) return null;
@@ -928,9 +1109,9 @@ export function versionSource(jobs, groups, groupId, presetId, versionId, setKey
     }
     for (const c of job.configSnapshots) {
       const preset = c.presetId || c.snapshotId;
+      if (scope && comparisonScope(c) !== scope) continue;
       if (preset !== presetId) continue;
-      const skills = (c.revisions ?? []).filter(r => r.path).map(r => [r.source, r.path, r.commit]);
-      if (versionId !== null && snapshotVersionId(c, preset, skills) !== versionId) continue;
+      if (versionId !== null && snapshotVersionId(c, preset) !== versionId) continue;
       snapshot ??= c;
     }
   }

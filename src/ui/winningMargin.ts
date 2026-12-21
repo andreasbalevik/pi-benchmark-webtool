@@ -1,14 +1,35 @@
-type Result = { score?: number; duration: { median: number | null } };
+export type Pair = {
+  metric: 'passes' | 'usable' | 'time' | 'tokens' | 'spread' | null;
+  advantage: number;
+  timeDelta: number;
+  tokenDelta: number | null;
+  timePct: number | null;
+  tokensPct: number | null;
+  faster: number;
+  tasks: number;
+};
 
-// Rank sums measure placement, not speed. Only use time when it decided the tie.
-export function winningMargin(first: Result, second: Result, runnerUp: string) {
-  const byTime = first.score == null || second.score == null || first.score === second.score;
-  const best = byTime ? first.duration.median : first.score;
-  const baseline = byTime ? second.duration.median : second.score;
-  if (best == null || baseline == null || baseline <= 0 || best >= baseline) {
-    return runnerUp + ' placed second.';
+function amount(value: number) {
+  return (Math.round(Math.abs(value) * 10) / 10 || '<0.1').toString();
+}
+
+export function winningMargin(pair: Pair, runnerUp: string) {
+  const n = amount(pair.advantage);
+  switch (pair.metric) {
+    case 'passes': return n + ' percentage points more example passes than ' + runnerUp + '.';
+    case 'usable': return n + ' percentage points more usable results than ' + runnerUp + '.';
+    case 'spread': return n + ' ms less within-task variation than ' + runnerUp + '.';
+    case 'time': return n + '% less time per task than ' + runnerUp + '.';
+    case 'tokens': return n + '% fewer tokens per task than ' + runnerUp + '.';
+    default: return 'No clear winner.';
   }
-  const rounded = Math.round((baseline - best) / baseline * 1000) / 10;
-  const percent = rounded === 0 ? '<0.1' : rounded;
-  return percent + '% lower ' + (byTime ? 'median time' : 'rank sum') + ' than ' + runnerUp + '.';
+}
+
+export function referenceSummary(pair: Pair) {
+  function delta(value: number | null, unit: string) {
+    if (value == null) return unit + ' unavailable';
+    return (value === 0 ? '0' : (value > 0 ? '+' : '−') + amount(value)) + '% ' + unit;
+  }
+  return [delta(pair.timePct, 'time'), delta(pair.tokensPct, 'tokens'),
+    'faster on ' + pair.faster + '/' + pair.tasks + ' tasks'].join(' · ');
 }

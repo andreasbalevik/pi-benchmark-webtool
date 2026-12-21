@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -8,11 +7,11 @@ import { Link } from '@astryxdesign/core/Link';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { apiGet, artifactUrl, fetchText } from '../api';
-import { Breadcrumb, CodeBlock, ElapsedTime, ErrorBanner, ExecStatusBadge, IdleAge, Loading, PageHeader, fmtDate, fmtDuration } from '../components';
+import { Breadcrumb, StatusText, CodeBlock, ElapsedTime, ErrorBanner, ExecStatus, IdleAge, Loading, PageHeader, fmtDate, fmtDuration } from '../components';
 
 function skillVersionTags(skills: any[], versions?: any[]) {
   if (versions?.length) {
-    return versions.map((v: any) => (v.version ? `${v.folder} v${v.version}` : `${v.folder}@${String(v.sha256).slice(0, 8)}`)).join(', ');
+    return versions.map((v: any) => (v.version ? `${v.folder} skill v${v.version}` : `${v.folder}@${String(v.sha256).slice(0, 8)}`)).join(', ');
   }
   const byFolder = new Map<string, string>();
   for (const f of skills) {
@@ -71,6 +70,7 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
   }
   if (!data) return <Loading />;
   const { execution, task, configuration, artifacts } = data;
+  const usageInfo = execution.usageCorrection ?? execution.activityStats;
   const attempts: any[] = data.attempts ?? [];
   const latestAttempt = attempts.length ? Math.max(...attempts.map((a) => a.attempt)) : (execution.attempt ?? 1);
   const superseded = (execution.attempt ?? 1) < latestAttempt;
@@ -81,7 +81,7 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
       {navigate ? (
         <Breadcrumb
           items={[
-            { label: 'Jobs', path: '/jobs' },
+            { label: 'Run', path: '/jobs' },
             ...(execution.jobId ? [{ label: 'Job', path: `/jobs/${execution.jobId}` }] : []),
             { label: `Execution #${execution.taskOrdinal}` },
           ]}
@@ -93,9 +93,9 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
         description={`${task?.title ?? execution.problemId} · ${fmtDate(execution.startedAt)} – ${fmtDate(execution.endedAt)}`}
       />
       <HStack gap={2} wrap="wrap" vAlign="center">
-        <ExecStatusBadge status={execution.status} />
-        {superseded ? <Badge variant="neutral" label={`Superseded by attempt #${latestAttempt}`} /> : null}
-        {!superseded && attempts.length > 1 ? <Badge variant="info" label={`Attempt #${execution.attempt} of ${latestAttempt}`} /> : null}
+        <ExecStatus status={execution.status} />
+        {superseded ? <StatusText>{`Superseded by attempt #${latestAttempt}`}</StatusText> : null}
+        {!superseded && attempts.length > 1 ? <StatusText color="accent">{`Attempt #${execution.attempt} of ${latestAttempt}`}</StatusText> : null}
         {execution.status === 'running' && execution.startedAt ? (
           <HStack gap={1} vAlign="center">
             <Text type="supporting">Elapsed:</Text>
@@ -124,6 +124,13 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
           ))}
         </HStack>
       ) : null}
+      {execution.error ? <ErrorBanner error={execution.error} /> : null}
+
+      <VStack gap={2}>
+        <Heading level={2}>Result</Heading>
+        {output !== null && output !== '' ? <CodeBlock text={output} /> : <Text type="supporting">No text output recorded.</Text>}
+      </VStack>
+
       <VStack gap={2}>
         <Heading level={2}>Session log</Heading>
         {data.logPath ? (
@@ -134,7 +141,7 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
           </HStack>
         ) : null}
         <Text type="supporting">
-          The full Pi RPC transcript for this execution (one JSON object per line), plus the final text output and produced files.
+          Pi RPC transcript (JSONL) · final output · produced files.
           {transcriptArtifact ? <> Download: <Link href={artifactUrl(execution.id, transcriptArtifact.id)}>transcript.jsonl</Link>.</> : null}
         </Text>
         {data.workspacePath ? (
@@ -149,18 +156,6 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
           <Text type="supporting">No log file on disk for this execution (workspace unavailable); use the transcript download in Artifacts below.</Text>
         ) : null}
       </VStack>
-      {execution.error ? <ErrorBanner error={execution.error} /> : null}
-
-      <VStack gap={2}>
-        <Heading level={2}>Result</Heading>
-        {output !== null && output !== '' ? <CodeBlock text={output} /> : <Text type="supporting">No text output recorded.</Text>}
-      </VStack>
-
-      <VStack gap={2}>
-        <Heading level={2}>Task text that was sent</Heading>
-        {task ? <CodeBlock text={task.text} /> : <Text type="supporting">No snapshot text.</Text>}
-      </VStack>
-
       <VStack gap={2}>
         <Heading level={2}>Configuration</Heading>
         <Card>
@@ -194,7 +189,7 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
                   return (
                     <VStack key={v.folder} gap={1}>
                       <HStack gap={2} vAlign="center">
-                        <Text type="supporting">{v.folder} {v.version ? `v${v.version}` : `@${String(v.sha256).slice(0, 8)}`} ({String(v.sha256).slice(0, 8)})</Text>
+                        <Text type="supporting">{v.folder} {v.version ? `skill v${v.version}` : `@${String(v.sha256).slice(0, 8)}`} ({String(v.sha256).slice(0, 8)})</Text>
                         <Button label={openContent[key] ? 'Hide SKILL.md' : 'View SKILL.md'} size="sm" variant="ghost" onClick={() => setOpenContent((c) => ({ ...c, [key]: !c[key] }))} />
                       </HStack>
                       {openContent[key] ? <CodeBlock text={file?.content ?? '(no stored content)'} /> : null}
@@ -208,16 +203,32 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
             ) : null}
             {configuration?.globalInstructions ? (
               <Text type="supporting">
-                Global instructions: {configuration.globalInstructions.path} · commit {(configuration.globalInstructions.commit ?? '').slice(0, 12)} (frozen)
+                Global instructions: {configuration.globalInstructions.path}
+                {configuration.globalInstructionsVersion ? ` · instructions v${configuration.globalInstructionsVersion}` : ''}
+                {' '}· commit {(configuration.globalInstructions.commit ?? '').slice(0, 12)} (frozen)
               </Text>
             ) : configuration?.includeContextFiles ? (
               <Text type="supporting">Global instruction: on (host context files loaded)</Text>
             ) : null}
             <Text type="supporting">
-              Usage: tokens {execution.usage?.totalTokens ?? 'unavailable'} · cost{' '}
+              Tokens {execution.usage?.totalTokens ?? 'unavailable'} · cost{' '}
               {execution.cost?.total ?? 'unavailable'}
-              {execution.usage ? ` (input ${execution.usage.input ?? '?'}, output ${execution.usage.output ?? '?'})` : ''}
+              {execution.usage ? ` (input ${execution.usage.input ?? '?'}, output ${execution.usage.output ?? '?'}, cache read ${execution.usage.cacheRead ?? '?'}, cache write ${execution.usage.cacheWrite ?? '?'})` : ''}
             </Text>
+            {usageInfo?.usageComplete === false ? (
+              <Text type="supporting">Incomplete usage · {usageInfo.error ?? `${usageInfo.observedTokens} tokens recorded`}</Text>
+            ) : execution.usageCorrection ? (
+              <Text type="supporting">Recalculated from {usageInfo.usageMessages} replies · previously {usageInfo.originalTotalTokens ?? 'unavailable'}</Text>
+            ) : null}
+            {execution.environmentExclusion && (
+              <Text weight="semibold">Excluded from ranking · System sleep {execution.environmentExclusion.sleptAt} – {execution.environmentExclusion.wokeAt}</Text>
+            )}
+            <Text type="supporting">Completed compactions {execution.compaction?.events.filter((event: any) => event.status === 'completed').length ?? '—'}</Text>
+            {execution.compaction?.events.map((event: any, i: number) => (
+              <Text type="supporting" key={i}>
+                {event.at && event.at + ' · '}{event.turn > 0 && 'Turn ' + event.turn + ' · '}{event.status} · {event.reason ?? 'unknown trigger'} · {event.tokensBefore ?? '—'} → ~{event.estimatedTokensAfter ?? '—'} tokens
+              </Text>
+            ))}
             {execution.activityStats ? (
               <Text type="supporting">
                 Activity: {execution.activityStats.toolCalls} tool calls · median tool time {fmtDuration(execution.activityStats.medianToolMs)} · longest tool {fmtDuration(execution.activityStats.maxToolMs)} · longest silence during tools {fmtDuration(execution.activityStats.maxIdleToolMs)} · longest silence while streaming {fmtDuration(execution.activityStats.maxIdleStreamingMs)} · tool errors {execution.activityStats.toolErrors ?? '?'} · test runs {execution.activityStats.testRuns ?? '?'} · rework edits {execution.activityStats.reworkEdits ?? '?'}
@@ -225,17 +236,27 @@ export default function ExecutionDetailPage({ executionId, navigate }: { executi
             ) : null}
             {execution.qualityStats ? (
               <Text type="supporting">
-                Solution size: {execution.qualityStats.solutionLoc} lines{execution.qualityStats.files?.length ? ` (${execution.qualityStats.files.map((f: any) => f.path).join(', ')})` : ''}
+                Solution size: {execution.qualityStats.solutionLoc == null ? '—' : execution.qualityStats.solutionLoc + ' lines'}{execution.qualityStats.files?.length ? ` (${execution.qualityStats.files.map((f: any) => f.path).join(', ')})` : ''}
                 {execution.qualityStats.skillRootsExpected?.length
                   ? ` · Skills loaded: ${(execution.qualityStats.skillRootsLoaded ?? []).join(', ') || 'none'} of ${execution.qualityStats.skillRootsExpected.join(', ')}`
                   : ''}
                 {execution.qualityStats.verification
-                  ? ` · Verification: ${execution.qualityStats.verification.status} (${execution.qualityStats.verification.passed}/${execution.qualityStats.verification.total} examples)`
+                  ? ` · Verification: ${execution.qualityStats.verification.status} (${execution.qualityStats.verification.passed}/${execution.qualityStats.verification.total} checks) ${execution.qualityStats.verification.detail ?? ""}`
                   : ''}
               </Text>
             ) : null}
           </VStack>
         </Card>
+      </VStack>
+
+      <VStack gap={2}>
+        <Heading level={2}>{task?.followUps?.length ? 'Task sequence' : 'Task text that was sent'}</Heading>
+        {task?.followUps?.length ? [task.text, ...task.followUps].map((prompt, i) => (
+          <details key={i}>
+            <summary>Prompt {i+1} of {task.followUps.length+1}</summary>
+            <CodeBlock text={prompt} />
+          </details>
+        )) : task ? <CodeBlock text={task.text} /> : <Text type="supporting">No snapshot text.</Text>}
       </VStack>
 
       <VStack gap={2}>

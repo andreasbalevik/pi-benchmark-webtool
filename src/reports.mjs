@@ -1,3 +1,6 @@
+import { observations } from './observations.mjs';
+import { winnerEvidence } from './winner.mjs';
+import { sumUsage, totalTokens } from './usage.mjs';
 import { createHash } from 'node:crypto';
 
 export function sha256(text) {
@@ -35,6 +38,7 @@ const EXECUTION_STATUSES = [
 
 // Primary exclusion reason for one execution, counted once.
 export function exclusionReason(execution, snapshotItem) {
+  if (execution.environmentExclusion) return execution.environmentExclusion.reason;
   // Configured skills that were never loaded during the run exclude the
   // execution whatever its status; older executions have no such record.
   const qs = execution.qualityStats;
@@ -146,15 +150,13 @@ export function summarizeExecutions(executions, snapshotByOrdinal) {
   }
   const durations = eligible.map((e) => e.durationMs);
   const distinctIterations = new Set(eligible.map((e) => `${e.jobId}:${e.iteration}`)).size;
-  const withUsage = eligible.filter((e) => e.usage && typeof e.usage === 'object');
+  const withUsage = eligible.filter((e) => tokenCount(e) !== null);
   const tokenTotals = withUsage.reduce((acc, e) => {
     acc.input += e.usage.input ?? 0;
     acc.output += e.usage.output ?? 0;
     acc.cacheRead += e.usage.cacheRead ?? 0;
     acc.cacheWrite += e.usage.cacheWrite ?? 0;
-    acc.total += typeof e.usage.totalTokens === 'number'
-      ? e.usage.totalTokens
-      : (e.usage.input ?? 0) + (e.usage.output ?? 0) + (e.usage.cacheRead ?? 0) + (e.usage.cacheWrite ?? 0);
+    acc.total += tokenCount(e);
     return acc;
   }, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
   const withCost = eligible.filter((e) => e.cost && typeof e.cost.total === 'number');
@@ -220,7 +222,7 @@ export function summarizeExecutions(executions, snapshotByOrdinal) {
 export function snapshotKeyOf(snapshot) {
   return canonicalStringify({
     taskSetId: snapshot.taskSetId,
-    items: snapshot.items.map((i) => ({ problemId: i.problemId, sha256: i.sha256 })),
+    items: snapshot.items.map((i) => ({ problemId: i.problemId, sha256: i.sha256, ...(i.definitionHash ? { definitionHash: i.definitionHash } : {}) })),
   });
 }
 
@@ -263,64 +265,227 @@ export function partitionArchivedJobs(jobs) {
   return { visible, archived };
 }
 
-// datasets, so raw counts are not comparable. Shared by the per-job
-// comparison and the pooled combined comparison so both apply exactly
-// the same winner rules.
-function metricRanks(configurations, valueOf) {
-  const present = configurations.filter((c) => valueOf(c) !== null);
-  const ranks = new Map();
-  if (!present.length) return ranks;
-  const sorted = [...present].sort((a, b) => valueOf(a) - valueOf(b));
-  let lastRank = 0;
-  let lastValue = null;
-  sorted.forEach((c, i) => {
-    const v = valueOf(c);
-    if (v !== lastValue) { lastRank = i + 1; lastValue = v; }
-    ranks.set(c.snapshotId, lastRank);
-  });
-  for (const c of configurations) {
-    if (!ranks.has(c.snapshotId)) ranks.set(c.snapshotId, present.length + 1);
-  }
-  return ranks;
+export function comparisonScope(c) {
+  return sha256(canonicalStringify({
+    provider: c.provider, model: c.modelId, schema: c.schemaVersion, runner: c.runner,
+    pi: c.piVersion, baseline: c.baseline, limits: c.limits, environment: c.environment, network: c.networkPolicy,
+  }));
 }
 
-export function rankComparison(configurations) {
-  if (configurations.length < 2) {
-    return { winnerSnapshotId: null, reason: 'single', successDiff: 0, medianDiffPct: null, scores: {}, scoreTieBreak: false, level: evidenceLevel(configurations) };
-  }
-  const medianOf = (c) => c.duration?.median ?? null;
-  const rangeOf = (c) => (c.duration?.median == null || c.duration?.min == null || c.duration?.max == null)
-    ? null : c.duration.max - c.duration.min;
-  const tokensOf = (c) => c.usage?.meanPerExecution ?? null;
-  const rankMaps = [medianOf, rangeOf, tokensOf].map((f) => metricRanks(configurations, f)).filter((m) => m.size);
-  const scores = {};
-  for (const c of configurations) {
-    scores[c.snapshotId] = rankMaps.reduce((sum, m) => sum + (m.get(c.snapshotId) ?? 0), 0);
-  }
-  const ranked = [...configurations].sort((a, b) => {
-    if (scores[a.snapshotId] !== scores[b.snapshotId]) return scores[a.snapshotId] - scores[b.snapshotId];
-    const am = medianOf(a);
-    const bm = medianOf(b);
-    if (am === null && bm === null) return 0;
-    if (am === null) return 1;
-    if (bm === null) return -1;
-    return am - bm;
+export function isPlainPiSnapshot(config) {
+  return config?.noExtensions === true && !config.noBuiltinTools
+    && !(config.extensions?.length) && !(config.skills?.length)
+    && !(config.packagesResolved?.length) && !config.includeContextFiles
+    && !config.globalInstructions?.content;
+}
+
+// Retries belong to the same attempt at solving one task. Charge their
+// elapsed time and tokens once, keeping the final outcome and artifacts.
+export function rankingExecutions(executions) {
+  const key = e => JSON.stringify([e.configSnapshotId, e.taskOrdinal, e.iteration]);
+  const groups = Map.groupBy(executions ?? [], key);
+  return latestExecutions(executions).map(e => {
+    if (e.environmentExclusion) return e;
+    const attempts = groups.get(key(e)).filter(a => !a.environmentExclusion);
+    if (attempts.length === 1) return e;
+    const { usage, cost } = sumUsage(attempts);
+    return { ...e, durationMs: attempts.every(a => Number.isFinite(a.durationMs))
+      ? attempts.reduce((n, a) => n + a.durationMs, 0) : null,
+      usage, cost };
   });
-  const [first, second] = ranked;
-  const successDiff = first.successful - second.successful;
-  const scoresTied = scores[first.snapshotId] === scores[second.snapshotId];
-  let reason = 'tie';
-  let winnerSnapshotId = null;
-  let medianDiffPct = null;
-  if (rankMaps.length && (!scoresTied
-    || (medianOf(first) !== null && (medianOf(second) === null || medianOf(first) < medianOf(second))))) {
-    reason = 'score';
-    winnerSnapshotId = first.snapshotId;
-    if (medianOf(first) !== null && medianOf(second) !== null && medianOf(first) < medianOf(second)) {
-      medianDiffPct = Math.round(((medianOf(second) - medianOf(first)) / medianOf(second)) * 1000) / 10;
+}
+
+function tokenCount(e) {
+  return totalTokens(e.usage);
+}
+
+// Retain every repetition within a shared task and environment. The
+// iteration number is local to a job and is not a matching criterion.
+export function matchSamples(entries, outcomes = false) {
+  const matched = entries.map(() => []);
+  const slots = entries.map(entry => {
+    const map = new Map();
+    for (const sample of entry.samples) {
+      const execution = outcomes ? trialOutcome(sample) : sample.reason ? null : sample.execution;
+      if (!execution) continue;
+      const key = sample.key ?? execution.taskOrdinal;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(execution);
+    }
+    return map;
+  });
+  for (const key of slots[0]?.keys() ?? []) {
+    if (slots.every(map => map.has(key))) slots.forEach((map,i) => matched[i].push(...map.get(key)));
+  }
+  return matched;
+}
+
+function trialOutcome(sample) {
+  const { reason, execution } = sample;
+  if (execution.environmentExclusion || reason === 'system_sleep' || reason === 'incomplete' || !['succeeded', 'failed', 'timed_out', 'aborted'].includes(execution.status)) return null;
+  const usable = !reason || reason === 'normalized';
+  const check = execution.qualityStats?.verification;
+  const passed = usable && check?.status === 'passed';
+  const missing = check?.detail === 'no solution file found';
+  const incorrect = check?.status === 'failed' && !missing;
+  return { ...execution, usable, passed, missing, incorrect, assessed: passed || !usable };
+}
+
+function mean(values) {
+  return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+}
+
+function taskMetrics(executions) {
+  const times = executions.map(e => e.durationMs);
+  const time = median(times);
+  const tokens = executions.map(tokenCount);
+  return {
+    time, spread: median(times.map(t => Math.abs(t - time))),
+    tokens: tokens.every(Number.isFinite) ? mean(tokens) : null,
+  };
+}
+
+function pairedEvidence(measured, trials, singlePass) {
+  const groups = [...Map.groupBy(measured, e => e.taskOrdinal).values()];
+  const tasks = groups.map(taskMetrics);
+  const outcomes = [...Map.groupBy(trials, e => e.taskOrdinal).values()];
+  const rate = key => mean(outcomes.map(group => group.filter(e => e[key]).length / group.length));
+  const passRate = null; // Set after intersecting assessable tasks across rows.
+  const usableRate = rate('usable');
+  return {
+    tasks, passRate, usableRate,
+    evidence: {
+      passRate, usableRate,
+      incorrect: trials.filter(e => e.incorrect).length,
+      missing: trials.filter(e => e.missing).length,
+      runFailures: trials.filter(e => !e.usable && !e.missing && !e.incorrect).length,
+      unverified: trials.filter(e => !e.assessed).length,
+      singles: groups.filter(g => g.length === 1).length,
+      trials: trials.length, usable: trials.filter(e => e.usable).length,
+      passed: trials.filter(e => e.passed).length, tasks: tasks.length,
+      spread: singlePass ? null : median(tasks.map(t => t.spread)),
+    },
+  };
+}
+
+// Take the median on a symmetric scale. Convert back to the opponent's
+// baseline afterwards, so reversing the pair cannot reverse the verdict.
+function comparePair(a, b, withTokens) {
+  const difference = key => median(a.tasks.map((task, i) => {
+    const x = task[key], y = b.tasks[i][key];
+    return 100 * (x - y) / (Math.max(x, y) || 1);
+  }));
+  const relative = delta => delta == null || delta === 100 ? null : delta > 0 ? 100 * delta / (100 - delta) : delta;
+  const time = difference('time');
+  const tokens = withTokens ? difference('tokens') : null;
+  const timePct = relative(time);
+  const tokensPct = withTokens ? relative(tokens) : null;
+  const passPoints = 100 * (a.passRate - b.passRate);
+  const usablePoints = 100 * (a.usableRate - b.usableRate);
+  const result = { timeDelta: time, tokenDelta: tokens, timePct, tokensPct, passPoints, usablePoints, tasks: a.tasks.length,
+    faster: a.tasks.filter((task, i) => task.time < b.tasks[i].time).length };
+  // Passes and usable rates decide only with a clear margin: below
+  // 5 percentage points the difference is noise at typical sample
+  // sizes, so the pair falls through to time, tokens and spread.
+  if (Math.abs(passPoints) >= 5) return { ...result, metric: 'passes', advantage: passPoints };
+  if (Math.abs(usablePoints) >= 5) return { ...result, metric: 'usable', advantage: usablePoints };
+  if (Math.abs(time) >= 2) return { ...result, metric: 'time', advantage: -time };
+  if (withTokens && Math.abs(tokens) >= 2) return { ...result, metric: 'tokens', advantage: -tokens };
+  if (a.evidence.spread == null || b.evidence.spread == null) return { ...result, metric: null, advantage: 0 };
+  const spread = b.evidence.spread - a.evidence.spread;
+  const scale = Math.max(median(a.tasks.map(t => t.time)), median(b.tasks.map(t => t.time)));
+  if (spread && Math.abs(spread) >= scale * 0.02) return { ...result, metric: 'spread', advantage: spread };
+  return { ...result, metric: null, advantage: 0 };
+}
+
+export function rankComparison(rows, entries, matched, finished = true) {
+  const trials = matchSamples(entries, true);
+  // Keep failures in the outcome denominator even if no timing survives.
+  // An uncheckable submission is unknown, never a failed example.
+  const checked = trials.map(batch => Map.groupBy(batch.filter(e => e.assessed), e => e.taskOrdinal));
+  const common = [...(checked[0]?.keys() ?? [])].filter(k => checked.every(m => m.has(k)));
+  const verified = matched.map(batch => Map.groupBy(batch.filter(e =>
+    e.qualityStats?.verification?.status === 'passed'), e => e.taskOrdinal));
+  const shared = common.filter(k => verified.every(m => m.has(k)));
+  const legacy = trials.every(batch => batch.every(e => !e.qualityStats?.verification));
+  const timed = legacy ? matched : verified.map(m => shared.flatMap(k => m.get(k)));
+  const singlePass = timed.some(batch => !batch.length ||
+    [...Map.groupBy(batch, e => e.taskOrdinal).values()].some(g => g.length === 1));
+  const data = timed.map((batch, i) => {
+    const d = pairedEvidence(batch, trials[i], singlePass);
+    d.passRate = mean(common.map(k => {
+      const group = checked[i].get(k);
+      return group.filter(e => e.passed).length / group.length;
+    }));
+    Object.assign(d.evidence, {
+      medianTime: median(d.tasks.map(t => t.time)),
+      medianTokens: d.tasks.every(t => t.tokens != null) ? median(d.tasks.map(t => t.tokens)) : null,
+      passRate: d.passRate, verifiedTasks: shared.length,
+      assessedTasks: common.length, totalTasks: new Set(trials[i].map(e => e.taskOrdinal)).size });
+    if (d.evidence.trials) {
+      rows[i].evidence = d.evidence;
+    } else {
+      // No shared basis: keep this entry's own-sample numbers for display.
+      // The level below still withholds any winner.
+      const ownTrials = matchSamples([entries[i]], true)[0];
+      const ownMeasured = entries[i].samples.filter(s => !s.reason).map(s => s.execution);
+      const own = pairedEvidence(ownMeasured, ownTrials, false);
+      const ownChecked = Map.groupBy(ownTrials.filter(e => e.assessed), e => e.taskOrdinal);
+      Object.assign(own.evidence, {
+        medianTime: median(own.tasks.map(t => t.time)),
+        medianTokens: own.tasks.every(t => t.tokens != null) ? median(own.tasks.map(t => t.tokens)) : null,
+        passRate: ownChecked.size ? mean([...ownChecked.values()].map(g => g.filter(e => e.passed).length / g.length)) : null,
+        verifiedTasks: [...ownChecked.values()].filter(g => g.some(e => e.passed)).length,
+        assessedTasks: ownChecked.size,
+        totalTasks: new Set(ownTrials.map(e => e.taskOrdinal)).size });
+      rows[i].evidence = own.evidence;
+    }
+    return d;
+  });
+  const enough = data.length && data.every(d => d.evidence.trials) &&
+    (matched.every(batch => batch.length) || common.length);
+  const measured = rows.some(row => row.duration.median != null);
+  const provisional = singlePass || data.some(d => d.evidence.unverified && !legacy);
+  const level = finished && enough ? (provisional ? 'preview' : 'benchmark') : measured ? 'observations' : 'none';
+  const result = { winnerSnapshotId: null, reason: rows.length < 2 ? 'single' : 'tie',
+    successDiff: 0, medianDiffPct: null, scores: {}, scoreTieBreak: false, level };
+  if (rows.length < 2 || !finished || !enough) return result;
+  const withTokens = data.every(d => d.tasks.length && d.tasks.every(task => task.tokens != null));
+  const reference = rows.findIndex(r => r.isReference);
+  for (const [i, row] of rows.entries()) {
+    const matchups = {};
+    let losses = 0;
+    let wins = 0;
+    for (const [j, opponent] of data.entries()) {
+      if (i === j) continue;
+      const pair = comparePair(data[i], opponent, withTokens);
+      matchups[rows[j].snapshotId] = pair;
+      if (j === reference) row.reference = pair;
+      if (pair.advantage < 0) losses++;
+      if (pair.advantage > 0) wins++;
+    }
+    // Half a loss for a draw. A cycle or a draw at the top has no outright winner.
+    const draws = rows.length - 1 - wins - losses;
+    row.record = { wins, draws, losses };
+    row.matchups = matchups;
+    result.scores[row.snapshotId] = losses + draws / 2;
+    if (wins === rows.length - 1) result.leaderSnapshotId = row.snapshotId;
+  }
+  if (result.leaderSnapshotId) {
+    const index = rows.findIndex(r => r.snapshotId === result.leaderSnapshotId);
+    result.award = winnerEvidence(index, rows, data, timed, trials);
+    if (!provisional && result.award.qualifies && !entries.some(e => e.provisional)) {
+      result.winnerSnapshotId = result.leaderSnapshotId;
+    }
+    const [first, second] = [...rows].sort((a, b) => result.scores[a.snapshotId] - result.scores[b.snapshotId]);
+    first.decision = first.matchups[second.snapshotId];
+    result.reason = 'score';
+    result.successDiff = first.successful - second.successful;
+    if (first.duration.median < second.duration.median) {
+      result.medianDiffPct = Math.round(1000 * (1 - first.duration.median / second.duration.median)) / 10;
     }
   }
-  return { winnerSnapshotId, reason, successDiff, medianDiffPct, scores, scoreTieBreak: winnerSnapshotId !== null && scoresTied, level: evidenceLevel(configurations) };
+  return result;
 }
 
 // Skill versions of one snapshot: one entry per skill folder, keyed by
@@ -372,6 +537,30 @@ export function skillVersionOrder(jobs) {
     list.sort((a, b) => a.seen.localeCompare(b.seen) || a.sha256.localeCompare(b.sha256));
     list.forEach((entry, i) => order.set(`${folder}|${entry.sha256}`, i + 1));
   }
+  return order;
+}
+
+// Display version numbers for global instruction files, by content
+// hash and first appearance, mirroring skillVersionOrder: the highest
+// number is the latest tested instructions content.
+export function instructionVersionOrder(jobs) {
+  const firstSeen = new Map();
+  for (const job of jobs ?? []) {
+    for (const cfg of job.configSnapshots ?? []) {
+      const gi = cfg.globalInstructions;
+      if (!gi?.sha256) continue;
+      const times = (job.executions ?? [])
+        .filter((e) => e.configSnapshotId === cfg.snapshotId && e.createdAt)
+        .map((e) => String(e.createdAt));
+      const seen = times.length ? times.sort()[0] : String(job.createdAt ?? '');
+      const prev = firstSeen.get(gi.sha256);
+      if (!prev || seen.localeCompare(prev) < 0) firstSeen.set(gi.sha256, seen);
+    }
+  }
+  const order = new Map();
+  [...firstSeen.entries()]
+    .sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]))
+    .forEach(([sha], i) => order.set(sha, i + 1));
   return order;
 }
 
@@ -519,7 +708,7 @@ export function presetCoverage(jobs, taskSetId, iterations = 0) {
         const key = `${e.taskOrdinal}:${iteration}`;
         const prev = group.slots.get(key);
         if (!prev || String(job.createdAt).localeCompare(String(prev.jobCreatedAt)) >= 0) {
-          group.slots.set(key, { status: e.status, jobCreatedAt: job.createdAt });
+          group.slots.set(key, { status: e.environmentExclusion?.reason ?? e.status, jobCreatedAt: job.createdAt });
         }
       }
     }
@@ -553,6 +742,7 @@ export function taskActivityStats(jobs) {
     const snapshot = job.taskSetSnapshot ?? {};
     const items = new Map((snapshot.items ?? []).map((i) => [i.ordinal, i]));
     for (const e of job.executions ?? []) {
+      if (e.environmentExclusion) continue;
       const item = items.get(e.taskOrdinal);
       const problemId = e.problemId ?? item?.problemId ?? null;
       const key = `${snapshot.taskSetId ?? ''}|${problemId ?? e.taskOrdinal}`;
@@ -604,30 +794,35 @@ export function taskActivityStats(jobs) {
 }
 
 // Per-job comparison (pyramid-principle report data): configurations of one
-// job ranked by the shared rank-sum rules in rankComparison, over figures
+// job ranked by the shared pairwise rules in rankComparison, over figures
 // from eligible executions. Numbers are never merged across configurations;
 // each figure stays under its own recorded conditions and is labelled by
 // evidence level.
-export function compareJob(job, versionOrder = skillVersionOrder([job])) {
+export function compareJob(job, versionOrder = skillVersionOrder([job]), instructionOrder = null) {
   const snapshot = job.taskSetSnapshot;
   const byOrdinal = new Map((snapshot?.items ?? []).map((i) => [i.ordinal, i]));
-  const latest = latestExecutions(job.executions ?? []);
+  const charged = rankingExecutions(job.executions ?? []);
   const normalization = jobNormalization(job);
-  const effective = normalization.applied ? latest.filter((e) => normalization.keptIds.has(e.id)) : latest;
+  const effective = normalization.applied ? charged.filter((e) => normalization.keptIds.has(e.id)) : charged;
 
   const configurations = (job.configSnapshots ?? []).map((cfg) => {
     const executions = effective.filter((e) => e.configSnapshotId === cfg.snapshotId);
     const summary = summarizeExecutions(executions, byOrdinal);
-    const rawExecutions = latest.filter((e) => e.configSnapshotId === cfg.snapshotId);
+    const rawExecutions = charged.filter((e) => e.configSnapshotId === cfg.snapshotId);
     const rawSummary = normalization.applied ? summarizeExecutions(rawExecutions, byOrdinal) : summary;
+    const corrections = (job.executions ?? []).filter(e => e.configSnapshotId === cfg.snapshotId && e.usageCorrection);
     const normalizedOut = normalization.droppedByConfig.get(cfg.snapshotId) ?? 0;
     const eligible = eligibleExecutions(executions, byOrdinal);
     return {
       snapshotId: cfg.snapshotId,
+      isReference: isPlainPiSnapshot(cfg),
       name: cfg.name,
       provider: cfg.provider,
       modelId: cfg.modelId,
       skillVersions: versionedSkillVersions(cfg, versionOrder),
+      globalInstructions: cfg.globalInstructions ?? null,
+      globalInstructionsVersion: cfg.globalInstructions?.sha256
+        ? instructionOrder?.get(cfg.globalInstructions.sha256) ?? null : null,
       packagesResolved: cfg.packagesResolved ?? [],
       extensionCount: (cfg.extensions ?? []).length,
       piVersion: cfg.piVersion ?? null,
@@ -642,6 +837,11 @@ export function compareJob(job, versionOrder = skillVersionOrder([job])) {
         ...(normalizedOut > 0 ? { normalized: normalizedOut } : {}),
       },
       usage: summary.usage,
+      observations: observations((job.executions ?? []).filter(e => e.configSnapshotId === cfg.snapshotId)),
+      usageCorrections: {
+        recalculated: corrections.filter(e => e.usageCorrection.usageComplete).length,
+        incomplete: corrections.filter(e => !e.usageCorrection.usageComplete).length,
+      },
       cost: summary.cost,
       duration: summary.duration,
       eligibleExecutionIds: eligible.map((e) => e.id),
@@ -677,7 +877,14 @@ export function compareJob(job, versionOrder = skillVersionOrder([job])) {
     if (row.winnerSnapshotId) wins[row.winnerSnapshotId] += 1;
   }
 
-  const comparison = rankComparison(configurations);
+  const entries = configurations.map((cfg, index) => ({
+    samples: charged.filter(e => e.configSnapshotId === cfg.snapshotId).map(execution => ({
+      execution, key: JSON.stringify([comparisonScope(job.configSnapshots[index]), execution.taskOrdinal]),
+      reason: !job.configSnapshots[index].conditionManifest || !byOrdinal.get(execution.taskOrdinal)?.sha256
+        ? 'incomplete' : exclusionReason(execution, byOrdinal.get(execution.taskOrdinal)),
+    })),
+  }));
+  const comparison = rankComparison(configurations, entries, matchSamples(entries), TERMINAL_JOB_STATUSES.has(job.status));
 
   return {
     jobId: job.id,
@@ -691,10 +898,4 @@ export function compareJob(job, versionOrder = skillVersionOrder([job])) {
     comparison,
     normalization: normalizationSummary(normalization),
   };
-}
-
-function evidenceLevel(configurations) {
-  if (configurations.length === 0) return 'none';
-  if (!configurations.some((c) => c.duration.median !== null)) return 'none';
-  return configurations.every((c) => c.duration.benchmarkEligible) ? 'benchmark' : 'observations';
 }

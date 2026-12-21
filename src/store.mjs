@@ -1,14 +1,21 @@
+import { compactionStats } from './observations.mjs';
+import { usageCollector } from './usage.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+const EXECUTION_SELECT = `SELECT e.*, u.summary_json AS usage_correction,
+  s.slept_at, s.woke_at, c.stats_json AS compaction_json FROM executions e
+  LEFT JOIN sleep_exclusions s ON s.execution_id = e.id
+  LEFT JOIN execution_compactions c ON c.execution_id = e.id
+  LEFT JOIN execution_usage_corrections u ON u.execution_id = e.id`;
+
 export const nowIso = () => new Date().toISOString();
 export const newId = () => randomUUID();
 
 // Every explicitly created group starts with this plain-Pi configuration
-// as its first member. It is the reference other members are timed
-// against (see referenceTimeoutMs in server.mjs).
+// as its first member for display and comparison.
 export const REFERENCE_PRESET_NAME = 'Plain Pi (reference)';
 // Name used before the UI switched to English; existing rows keep it.
 const LEGACY_REFERENCE_PRESET_NAME = 'Ren Pi (referanse)';
@@ -128,6 +135,85 @@ export class Store {
     if (!executionColumns.includes('quality_stats')) {
       this.db.exec('ALTER TABLE executions ADD COLUMN quality_stats TEXT');
     }
+    this.backfillUsage();
+    this.prepareObservations();
+  }
+
+  prepareObservations() {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS sleep_exclusions (
+      execution_id TEXT PRIMARY KEY REFERENCES executions(id) ON DELETE CASCADE,
+      slept_at TEXT NOT NULL, woke_at TEXT NOT NULL, recorded_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS execution_compactions (
+      execution_id TEXT PRIMARY KEY REFERENCES executions(id) ON DELETE CASCADE,
+      transcript_id TEXT NOT NULL, stats_json TEXT NOT NULL
+    )`);
+    const pending = this.db.prepare(`SELECT e.id, a.id AS transcript_id FROM executions e
+      JOIN artifacts a ON a.execution_id=e.id AND a.kind='transcript'
+      WHERE e.ended_at IS NOT NULL AND json_type(e.activity_stats,'$.compaction') IS NULL
+      AND NOT EXISTS (SELECT 1 FROM execution_compactions c WHERE c.execution_id=e.id)`).all();
+    const insert = this.db.prepare('INSERT OR IGNORE INTO execution_compactions VALUES (?, ?, ?)');
+    for (const row of pending) {
+      const log = this.getArtifact(row.transcript_id);
+      if (!log || createHash('sha256').update(log.content).digest('hex') !== log.meta.sha256) continue;
+      const stats = compactionStats(log.content.toString('utf8').split('\n'));
+      insert.run(row.id, row.transcript_id, JSON.stringify(stats));
+    }
+  }
+
+  recordSleep(intervals) {
+    if (!intervals.length) return 0;
+    const insert = this.db.prepare('INSERT OR IGNORE INTO sleep_exclusions VALUES (?, ?, ?, ?)');
+    let count = 0;
+    const rows = this.db.prepare(`SELECT id,started_at,ended_at FROM executions
+      WHERE started_at IS NOT NULL AND ended_at IS NOT NULL`).all();
+    for (const row of rows) {
+      const start = Date.parse(row.started_at), end = Date.parse(row.ended_at);
+      // pmset truncates timestamps to seconds. Require definite overlap.
+      const hit = intervals.find(i => start < i.end && end > i.start + 1000);
+      if (hit) count += insert.run(row.id, new Date(hit.start).toISOString(),
+        new Date(hit.end).toISOString(), nowIso()).changes;
+    }
+    return count;
+  }
+
+  // Pre-rotation runners stored only the last assistant message. Preserve
+  // that evidence, even when the transcript cannot supply a complete total.
+  backfillUsage() {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS execution_usage_corrections (
+      execution_id TEXT PRIMARY KEY REFERENCES executions(id) ON DELETE CASCADE,
+      transcript_id TEXT, summary_json TEXT NOT NULL, created_at TEXT NOT NULL
+    )`);
+    const pending = this.db.prepare(`SELECT e.id, e.activity_stats, a.id AS transcript_id
+      FROM executions e LEFT JOIN artifacts a ON a.execution_id = e.id AND a.kind = 'transcript'
+      WHERE e.status NOT IN ('planned', 'running') AND (a.id IS NOT NULL OR e.usage_json IS NOT NULL)
+        AND json_extract(e.activity_stats, '$.usageMessages') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM execution_usage_corrections u WHERE u.execution_id = e.id)`).all();
+    if (!pending.length) return;
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO execution_usage_corrections
+      (execution_id, transcript_id, summary_json, created_at) VALUES (?, ?, ?, ?)`);
+    this.transaction(() => {
+      for (const row of pending) {
+        const log = row.transcript_id && this.getArtifact(row.transcript_id);
+        const collector = usageCollector();
+        let error = null;
+        if (!log) error = 'missing transcript';
+        else if (createHash('sha256').update(log.content).digest('hex') !== log.meta.sha256) error = 'transcript checksum mismatch';
+        else {
+          try {
+            for (const line of log.content.toString('utf8').split('\n')) {
+              if (line.trim()) collector.observe(JSON.parse(line));
+            }
+          } catch (err) {
+            if (!(err instanceof SyntaxError)) throw err;
+            error = 'invalid transcript';
+          }
+        }
+        const summary = error ? { usage: null, cost: null, stats: { usageComplete: false, error } }
+          : collector.summary(JSON.parse(row.activity_stats)?.turns);
+        insert.run(row.id, row.transcript_id, JSON.stringify(summary), nowIso());
+      }
+    });
   }
 
   close() { this.db.close(); }
@@ -562,6 +648,8 @@ export class Store {
 
   executionRow(row) {
     if (!row) return null;
+    const correction = row.usage_correction && JSON.parse(row.usage_correction);
+    const original = row.usage_json ? JSON.parse(row.usage_json) : null;
     return {
       id: row.id, jobId: row.job_id, batchId: row.batch_id, taskOrdinal: row.task_ordinal,
       problemId: row.problem_id, configSnapshotId: row.config_snapshot_id, iteration: row.iteration,
@@ -569,8 +657,11 @@ export class Store {
       inputProof: row.input_proof === null ? null : Boolean(row.input_proof),
       startedAt: row.started_at, endedAt: row.ended_at, durationMs: row.duration_ms,
       stopReason: row.stop_reason, error: row.error, reason: row.reason,
-      usage: row.usage_json ? JSON.parse(row.usage_json) : null,
-      cost: row.cost_json ? JSON.parse(row.cost_json) : null,
+      usage: correction ? correction.usage : original,
+      cost: correction ? correction.cost : row.cost_json ? JSON.parse(row.cost_json) : null,
+      usageCorrection: correction ? { ...correction.stats, originalTotalTokens: original?.totalTokens ?? null } : null,
+      environmentExclusion: row.slept_at ? { reason: 'system_sleep', sleptAt: row.slept_at, wokeAt: row.woke_at } : null,
+      compaction: row.compaction_json ? JSON.parse(row.compaction_json) : JSON.parse(row.activity_stats ?? 'null')?.compaction ?? null,
       activityStats: row.activity_stats ? JSON.parse(row.activity_stats) : null,
       qualityStats: row.quality_stats ? JSON.parse(row.quality_stats) : null,
       workspacePath: row.workspace_path, attempt: row.attempt ?? 1,
@@ -645,11 +736,11 @@ export class Store {
   }
 
   getExecution(id) {
-    return this.executionRow(this.db.prepare('SELECT * FROM executions WHERE id = ?').get(id));
+    return this.executionRow(this.db.prepare(EXECUTION_SELECT + ' WHERE e.id = ?').get(id));
   }
 
   listExecutions(jobId, { limit = 200, cursor = null } = {}) {
-    let sql = 'SELECT * FROM executions WHERE job_id = ?';
+    let sql = EXECUTION_SELECT + ' WHERE e.job_id = ?';
     const params = [jobId];
     if (cursor) {
       sql += ' AND (task_ordinal > ? OR (task_ordinal = ? AND config_snapshot_id > ?) OR (task_ordinal = ? AND config_snapshot_id = ? AND iteration > ?))';
@@ -665,7 +756,7 @@ export class Store {
   }
 
   allExecutionsByJob(jobId) {
-    return this.db.prepare(`SELECT * FROM executions WHERE job_id = ?
+    return this.db.prepare(`${EXECUTION_SELECT} WHERE e.job_id = ?
       ORDER BY task_ordinal, config_snapshot_id, iteration`).all(jobId).map((r) => this.executionRow(r));
   }
 

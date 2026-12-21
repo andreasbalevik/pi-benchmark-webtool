@@ -1,12 +1,9 @@
-# User data never belongs in the image: database, workspaces, skills,
-# extensions and the local corpus copy are supplied at runtime instead.
-data/app/
-data/skills/*
-!data/skills/.gitkeep
-data/extensions/*
-!data/extensions/.gitkeep
-data/corpus/
-node_modules/
-public/
-.git/
-.env
+*
+!package.json
+!package-lock.json
+!astryx-themes.js
+!vite.config.mjs
+!index.html
+!src/
+!scripts/corpus.py
+!data/corpus-manifest.json

@@ -3,15 +3,21 @@ services:
     build: .
     ports:
       # Loopback only: the published host port is never exposed publicly.
-      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:${BENCH_PORT:-4317}:4317"
     environment:
-      # Pass only the selected provider's credential through your shell or a
-      # local .env file (never committed). Example:
-      # OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      BENCH_TIME_LIMIT_S: "600"
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      BENCH_TIME_LIMIT_S: "${BENCH_TIME_LIMIT_S:-600}"
+      BENCH_STALL_TIMEOUT_S: "${BENCH_STALL_TIMEOUT_S:-90}"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:4317/api/health').then(r => r.json()).then(h => process.exit(h.ok && h.corpus.available && h.piVersion === '1.10.0' ? 0 : 1))"
+      interval: 10s
+      timeout: 15s
+      retries: 5
     volumes:
       - ./data/app:/data/app
-      - ./data/corpus:/data/corpus:ro
-      - ./data/corpus-manifest.json:/data/corpus-manifest.json:ro
       - ./data/extensions:/data/extensions:ro
       - ./data/skills:/data/skills:ro

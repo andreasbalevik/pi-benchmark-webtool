@@ -103,7 +103,7 @@ function argsFor(example, entry) {
 
 const HARNESS = `
 import importlib.util, json, os, sys
-cfg = json.loads(os.environ["BENCH_VERIFY_JSON"])
+cfg = json.loads(os.environ.pop("BENCH_VERIFY_JSON"))
 spec = importlib.util.spec_from_file_location("candidate", cfg["file"])
 mod = importlib.util.module_from_spec(spec)
 try:
@@ -123,7 +123,11 @@ if fn is None:
 def eq(a, b):
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
     if isinstance(a, float) or isinstance(b, float):
+        if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+            return False
         try:
             return abs(float(a) - float(b)) <= 1e-5 * max(1.0, abs(float(b)))
         except Exception:
@@ -132,7 +136,10 @@ def eq(a, b):
 results = []
 for ex in cfg["examples"]:
     try:
-        results.append(bool(eq(fn(*ex["args"]), ex["output"])))
+        value = fn(*ex["args"])
+        if cfg["method"] == "twoSum" and isinstance(value, (list, tuple)):
+            value = sorted(value)
+        results.append(bool(eq(value, ex["output"])))
     except Exception:
         results.append(False)
 print(json.dumps({"results": results}))
@@ -160,18 +167,22 @@ async function findSolutionFile(workspaceDir, entry) {
   return null;
 }
 
-export async function verifySolution({ workspaceDir, problem, timeoutMs = 15000 }) {
+export async function verifySolution({ workspaceDir, problem, requireFile = false, timeoutMs = 15000 }) {
   const unverifiable = (detail) => ({ status: 'unverifiable', passed: 0, total: 0, detail });
   const entry = stubEntry(problem);
   if (!entry) return unverifiable('no entry point in problem stub');
+  const file = await findSolutionFile(workspaceDir, entry);
+  const missing = detail => requireFile ? { status: 'failed', passed: 0, total: 0, detail } : unverifiable(detail);
+  if (!file) return missing('no solution file found');
   const parsed = parseExamples(problem);
   const examples = parsed
     .map((e) => ({ args: argsFor(e, entry), output: e.output }))
     .filter((e) => e.args !== null);
   if (!examples.length) return unverifiable('no parseable examples');
-  const file = await findSolutionFile(workspaceDir, entry);
-  if (!file) return unverifiable('no solution file found');
-
+  // Some records also include illustrative diagrams in the examples array.
+  // Require every actual input/output case, including malformed ones.
+  const cases = problem.examples.filter(e => /(?:Input|Output):/i.test(e.example_text));
+  if (examples.length !== cases.length) return unverifiable('some examples could not be parsed');
   const run = await new Promise((resolve) => {
     execFile('python3', ['-c', HARNESS], {
       cwd: workspaceDir,
@@ -184,7 +195,8 @@ export async function verifySolution({ workspaceDir, problem, timeoutMs = 15000 
       },
     }, (error, stdout) => resolve({ error, stdout: String(stdout ?? '') }));
   });
-  if (run.error && !run.stdout.trim()) {
+  if (run.error?.code === 'ENOENT') return unverifiable('Python unavailable');
+  if (run.error) {
     return { status: 'failed', passed: 0, total: examples.length, detail: 'verification timed out or crashed' };
   }
   let parsedOut = null;
@@ -192,13 +204,14 @@ export async function verifySolution({ workspaceDir, problem, timeoutMs = 15000 
     const lines = run.stdout.trim().split('\n').filter(Boolean);
     parsedOut = JSON.parse(lines.at(-1));
   } catch {
-    return { status: 'failed', passed: 0, total: examples.length, detail: 'verification harness failed' };
+    return unverifiable('verification harness failed');
   }
   if (parsedOut.importError) {
     return { status: 'failed', passed: 0, total: examples.length, detail: `import failed: ${parsedOut.importError}` };
   }
-  if (parsedOut.noEntry) return unverifiable('entry point not found in solution');
+  if (parsedOut.noEntry) return missing('entry point not found in solution');
   const results = Array.isArray(parsedOut.results) ? parsedOut.results : [];
+  if (results.length !== examples.length || results.some(v => typeof v !== 'boolean')) return unverifiable('invalid verification result');
   const passed = results.filter(Boolean).length;
   return {
     status: passed === examples.length ? 'passed' : 'failed',

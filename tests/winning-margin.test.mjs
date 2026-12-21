@@ -1,15 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { winningMargin } from '../src/ui/winningMargin.ts';
+import { winningMargin, referenceSummary } from '../src/ui/winningMargin.ts';
 
-const row = (score, median) => ({ score, duration: { median } });
-
-test('the winning margin uses second place as baseline even when the winner is slower', () => {
-  assert.equal(winningMargin(row(5, 200), row(6, 100), 'Pi'), '16.7% lower rank sum than Pi.');
+test('The margin names the deciding metric even when the winner is slower', () => {
+  assert.equal(winningMargin({ metric: 'usable', advantage: 12.5 }, 'Pi'),
+    '12.5 percentage points more usable results than Pi.');
+  assert.equal(winningMargin({ metric: 'time', advantage: 25 }, 'v2'), '25% less time per task than v2.');
 });
 
-test('equal ranks use the median time difference without rounding a narrow win to zero', () => {
-  assert.equal(winningMargin(row(4, 75), row(4, 100), 'v2'), '25% lower median time than v2.');
-  assert.equal(winningMargin(row(4, 9999), row(4, 10000), 'v2'), '<0.1% lower median time than v2.');
-  assert.equal(winningMargin(row(4, 10), row(4, null), 'v2'), 'v2 placed second.');
+test('The reference summary distinguishes missing tokens from a zero change', () => {
+  assert.equal(referenceSummary({ timePct: 0, tokensPct: null, faster: 1, tasks: 3 }),
+    '0% time · tokens unavailable · faster on 1/3 tasks');
 });

@@ -19,6 +19,28 @@ function assign(bucket, owners, seen) {
   return false;
 }
 
+// Even sample across difficulties: round-robin one task per level per
+// round (in the given shuffled order) until count is reached or every
+// pool is exhausted. Levels with no tasks are skipped; when one pool
+// runs dry, later rounds fill from the remaining levels.
+export function sampleBalanced(shuffled, levels, count) {
+  const queues = new Map(levels.map(level => [level, shuffled.filter(p => p.difficulty === level)]));
+  const taken = levels.map(() => 0);
+  const problemIds = [];
+  const difficultyCounts = {};
+  let progress = true;
+  while (problemIds.length < count && progress) {
+    progress = false;
+    levels.forEach((level, i) => {
+      if (problemIds.length >= count || taken[i] >= queues.get(level).length) return;
+      problemIds.push(queues.get(level)[taken[i]++].problemId);
+      difficultyCounts[level] = (difficultyCounts[level] ?? 0) + 1;
+      progress = true;
+    });
+  }
+  return { problemIds, difficultyCounts };
+}
+
 export function sampleTopics(shuffled, topics, levels, count) {
   const buckets = topics.flatMap(topic => levels.map(difficulty => ({
     topic, difficulty, ids: shuffled.filter(p => p.difficulty === difficulty && p.topics.includes(topic)).map(p => p.problemId),

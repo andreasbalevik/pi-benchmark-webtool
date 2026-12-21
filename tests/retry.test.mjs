@@ -264,3 +264,21 @@ async function waitForJobTerminalCounts(jobId) {
     await new Promise((r) => setTimeout(r, 100));
   }
 }
+
+test('Equaliser replaces only the selected sleep slot and rejects stale retries', async () => {
+  const finished = await completedJob(1);
+  const [first, other] = finished.executions;
+  const route = '/api/jobs/' + finished.job.id + '/equalize-sleep';
+  const body = { executionIds: [first.id] };
+  const t = Date.parse(first.startedAt);
+  app.store.db.prepare('UPDATE executions SET ended_at=? WHERE id=?').run(new Date(t+5000).toISOString(),first.id);
+  const intervals = [{start:t-1500,end:t+1}];
+  app.store.recordSleep(intervals);
+  assert.equal(app.store.recordSleep(intervals),0);
+  assert.equal(app.store.getExecution(first.id).environmentExclusion.reason,'system_sleep');
+  assert.equal((await api('POST',route,body)).json.retriedCount,1);
+  const done = await waitForJob(finished.job.id);
+  assert.equal(done.executions.length,3);
+  assert.equal(done.executions.filter(e => e.taskOrdinal === other.taskOrdinal).length,1);
+  assert.equal((await api('POST',route,body)).status,409);
+});

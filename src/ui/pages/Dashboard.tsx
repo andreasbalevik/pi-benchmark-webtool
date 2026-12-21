@@ -1,5 +1,6 @@
-import { winningMargin } from '../winningMargin';
-import { useState, type MouseEvent, type ReactNode } from 'react';
+import { ObservationSummary, type Observations } from '../ObservationSummary';
+import { winningMargin, referenceSummary, type Pair } from '../winningMargin';
+import { useState, type ReactNode } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog } from '@astryxdesign/core/Dialog';
@@ -10,41 +11,51 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import {
-  ArrowRight, Check, ChevronRight, CircleHelp, CircleX, Code, Coins, FlaskConical, Layers3, Play,
-  Plus, RefreshCw, ShieldCheck, Timer, Trophy, UnfoldHorizontal,
+  ArrowRight, Check, ChevronRight, CircleHelp, Layers3, Play, X,
+  Plus, ShieldCheck, Trophy,
 } from 'lucide-react';
 import { apiGet, apiSend } from '../api';
 import {
-  Breadcrumb, ConfirmDialog, EmptyNotice, ErrorBanner, fmtDate, fmtDuration, JobStatusBadge, Loading,
-  PageHeader, usePolling,
+  Breadcrumb, ConfirmDialog, EmptyNotice, ErrorBanner, fmtDate, fmtDuration, JobStatus, Loading,
+  PageHeader, usePolling, commitUrl, follow,
 } from '../components';
 import { ArchivedResults, RerunSameTestButton, SkillVersionsPanel } from './ResultsPage';
 
 type Navigate = (path: string) => void;
 type Row = {
+  observations?: Observations;
   id: string; name: string; version: number; versionId: string; score?: number;
-  place?: number; provisional?: boolean; preset?: string;
+  record?: { wins: number; draws: number; losses: number };
+  versionCount?: number;
+  evidence: { medianTime: number | null; medianTokens: number | null; runFailures: number; totalTasks: number; missing: number; incorrect: number; unverified: number; singles: number; verifiedTasks?: number; passRate: number | null; usableRate: number | null; trials: number; usable: number; passed: number; tasks: number; spread: number | null };
+  decision?: Pair; reference?: Pair; isReference?: boolean;
+  place?: number; provisional?: boolean; pending?: boolean; preset?: string;
   selection: 'only' | 'best' | 'tie' | 'coverage';
-  duration: { median: number | null; min: number | null; max: number | null; distinctIterationCount: number };
+  duration: { executionCount: number; median: number | null; min: number | null; max: number | null; distinctIterationCount: number };
   usage: { meanPerExecution: number } | null;
   cost: { meanPerExecution: number } | null;
   loc: { median: number | null; executions: number } | null;
   process: { toolErrors: number | null; testRuns: number | null; reworkEdits: number | null; executions: number } | null;
-  available: number; exclusions: Record<string, number>; excluded: number; executionIds: string[];
+  successful: number; available: number; exclusions: Record<string, number>; excluded: number; executionIds: string[];
   versions: Report; firstSeen: string; modelId: string; piVersion: string;
+  models?: { provider: string | null; modelId: string | null }[];
   revisions: { source: string; commit: string; committedAt?: string; path?: string; recency?: string }[];
   skills: { folder: string; version: number; sha256: string }[];
   packages: { slug: string; version: string; commit: string }[];
   newest?: {
-    version: number; versionId: string;
+    version: number; versionId: string; modelId?: string | null;
+    skills?: { folder: string; version: number | null }[];
+    provisional?: boolean;
     duration: { median: number | null };
     sharedExecutions: number; deltaPct: number | null;
   } | null;
 };
 type Report = {
-  rows: Row[]; winnerId: string | null; iterations: number; matched: number; comparable: boolean;
+  award?: { repeats: number; minRepeats: number; effect: number; minEffect: number; p: number; alpha: number; points: boolean; consistent: boolean };
+  partial?: boolean; rows: Row[]; winnerId: string | null; iterations: number; matched: number; comparable: boolean; mixedModels?: boolean; observationsOnly?: boolean;
 };
 type Run = {
+  sleepRetries?: {id: string; preset: string}[];
   id: string; setKey: string; name: string; createdAt: string; status: string;
   successful: number; planned: number; versions: string[];
 };
@@ -55,16 +66,14 @@ type TaskResult = {
 type Group = {
   name: string; id: string; groupId: string | null; modelId: string; createdAt: string;
   memberCount: number; setCount: number; runCount: number; overall: Report; runs: Run[];
-  taskSets: { name: string; key: string; id: string; report: Report }[];
+  byModel?: { modelId: string; report: Report }[];
+  taskSets: { scopes?: {id: string; model: string}[]; name: string; key: string; id: string; modelIds?: string[]; report: Report }[];
   difficulties?: { difficulty: string; taskCount: number; report: Report }[];
 };
 
-function follow(navigate: Navigate, path: string) {
-  return (event: MouseEvent) => {
-    if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
-    event.preventDefault();
-    navigate(path);
-  };
+function rowModelLabel(row: Row) {
+  const models = [...new Set((row.models ?? []).map(m => m.modelId).filter(Boolean))];
+  return models.join(' · ') || row.modelId;
 }
 
 function count(n: number, label: string) {
@@ -91,16 +100,34 @@ function leader(report: Report) {
   return report.rows.find(row => row.id === report.winnerId);
 }
 
+// The row to highlight everywhere: the outright winner, or — when the
+// basis is provisional or partial and no winner is awarded — the unique
+// leader. Same visual treatment on every surface.
+function leadingRow(report: Report) {
+  const winner = leader(report);
+  if (winner) return winner;
+  if (!report.comparable || report.rows.length < 2) return null;
+  const [first, second] = report.rows;
+  return first && !first.pending && second?.score !== first.score ? first : null;
+}
+
 function margin(report: Report, versions = false) {
   const [first, second] = report.rows;
-  return winningMargin(first, second, versions ? 'v' + second.version : second.name + ' v' + second.version);
+  if (!first.decision || !second) return '';
+  return winningMargin(first.decision, resultLabel(second, versions));
 }
 
 function verdict(report: Report) {
+  if (report.observationsOnly) return 'Provisional order';
+  if (report.mixedModels) return 'Different models · no ranking';
   if (!report.matched) return 'No shared measurements';
   if (report.rows.length < 2) return 'Single entry';
-  if (!report.comparable) return 'One iteration only';
-  return report.winnerId ? '' : 'Tied for first';
+  if (!report.comparable) return 'Repeat the same task to compare';
+  return report.winnerId ? '' : 'No clear winner';
+}
+
+function resultLabel(row: Row, versions: boolean) {
+  return versions ? 'Setup v' + row.version : row.name + ' setup v' + row.version;
 }
 
 function Method({ onClose }: { onClose: () => void }) {
@@ -108,16 +135,21 @@ function Method({ onClose }: { onClose: () => void }) {
     <Dialog isOpen onOpenChange={open => { if (!open) onClose(); }} purpose="form">
       <VStack gap={4} maxWidth={520} className="method">
         <Heading level={2}>How ranking works</Heading>
-        <Text>Lower is better. Each bar shows the measured value relative to the largest in its column. A check marks the lowest value.</Text>
-        <Text>We add the ranks for median time, time spread (slowest minus fastest) and average tokens per execution. The lowest sum wins. Median time breaks ties. If token data is incomplete, only the two time measures count.</Text>
-        <Text>Each configuration enters once, with its best version on shared tests. Versions follow the order in which their settings and files first appeared. If versions tie we use the earlier one. If they lack two shared iterations, we show the version with the most measurements and flag it.</Text>
+        <Text>A check marks the deciding win against Plain Pi. A cross marks a loss. W–D–L counts all wins, draws and losses. A draw counts as half a win for placement.</Text>
+        <Text>A trophy requires 5 or more runs per shared task for each setup, a lead of at least 10% on the deciding metric (10 percentage points for rates), and p &lt; 0.05 against each opponent. Time and token comparisons require passed checks.</Text>
+        <Text>The two-sided sign test counts distinct tasks favoring each setup, ignoring ties. At least six decisive tasks are needed. Repeating one task cannot add votes. The table shows the weakest result for each requirement. Live rankings remain provisional.</Text>
+        <Text>A winner must beat every other setup head to head. We compare task pass rates on tasks assessed for everyone, then the share of usable results. Each task counts equally. Unverified solutions can be usable but have no confirmed pass.</Text>
+        <Text>Next we compare median time, then average tokens when complete, then time variation within tasks. Time and token changes show the median of the differences divided by the larger value on each shared task. Negative means less than Plain Pi. Differences under 2% of the larger value count as ties. For variation we use 2% of typical task time.</Text>
+        <Text>Each task uses all available repetitions within the same model and environment. A single measurement keeps its place with a warning. Retries add time and tokens.</Text>
+        <Text>Spread is the median absolute deviation within each task, summarized by its median. The Measurements section keeps raw values and changes relative to Plain Pi. These are observed differences, not confidence estimates.</Text>
+        <Text>Each configuration is ranked once, by its best version. Versions are independent and are never merged; open a configuration for individual versions. Uneven coverage uses the fraction of head-to-head points earned against comparable opponents. Passes and usable results need a 5-point margin to decide a pair; smaller gaps fall through to time, tokens and spread. High spread on the leader is flagged in the verdict. Only shared passes count for time and tokens on checked runs. Unknown results are excluded from pass rates.</Text>
         <Button label="Close" onClick={onClose} />
       </VStack>
     </Dialog>
   );
 }
 
-function MethodButton() {
+export function MethodButton() {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -127,31 +159,41 @@ function MethodButton() {
   );
 }
 
-const metrics = [
-  { label: 'Median', title: 'Median time', icon: Timer, value: (r: Row) => r.duration.median, format: fmtDuration, isObservation: false },
-  { label: 'Spread', title: 'Time spread', icon: UnfoldHorizontal, value: (r: Row) =>
-    r.duration.max == null || r.duration.min == null ? null : r.duration.max - r.duration.min, format: fmtDuration, isObservation: false },
-  { label: 'Tokens', title: 'Avg. tokens', icon: Coins, value: (r: Row) => r.usage?.meanPerExecution ?? null,
-    format: (value: number) => Math.round(value).toLocaleString('en-US'), isObservation: false },
-  // Observation only: solution size and process measures never enter the rank sum.
-  { label: 'Lines', title: 'Lines of code (median)', icon: Code, value: (r: Row) => r.loc?.median ?? null,
-    format: (value: number) => Math.round(value).toLocaleString('en-US'), isObservation: true },
-  { label: 'Errors', title: 'Tool errors (median)', icon: CircleX, value: (r: Row) => r.process?.toolErrors ?? null,
-    format: (value: number) => String(Math.round(value)), isObservation: true },
-  { label: 'Tests', title: 'Test runs (median)', icon: FlaskConical, value: (r: Row) => r.process?.testRuns ?? null,
-    format: (value: number) => String(Math.round(value)), isObservation: true },
-  { label: 'Rework', title: 'Rework edits (median)', icon: RefreshCw, value: (r: Row) => r.process?.reworkEdits ?? null,
-    format: (value: number) => String(Math.round(value)), isObservation: true },
-];
+function percent(value: number | null, signed = false) {
+  if (value == null) return '—';
+  const magnitude = Math.abs(value);
+  const sign = value < 0 ? '−' : signed && value > 0 ? '+' : '';
+  const digits = magnitude > 0 && magnitude < 0.1 ? '<0.1' : Number(magnitude.toFixed(1));
+  return sign + digits + '%';
+}
+
+const criteria = [
+  { key: 'passes', label: 'Passed ↑', title: 'Pass rate per task' },
+  { key: 'usable', label: 'Usable ↑', title: 'Usable results per task' },
+  { key: 'time', label: 'Δ Time ↓', title: 'Median paired time difference' },
+  { key: 'tokens', label: 'Δ Tokens ↓', title: 'Median paired token difference' },
+  { key: 'spread', label: 'Spread ↓', title: 'Typical variation within a task' },
+] as const;
+
+function RecordBar({ record }: { record: NonNullable<Row['record']> }) {
+  const { wins, draws, losses } = record;
+  return (
+    <VStack gap={1} className="record">
+      <b>{wins}–{draws}–{losses}</b>
+      <i className="record-bar" aria-hidden="true">
+        <i style={{ flexGrow: wins }} /><i style={{ flexGrow: draws }} /><i style={{ flexGrow: losses }} />
+      </i>
+    </VStack>
+  );
+}
 
 function Revision({ row }: { row: Row }) {
   return (
     <VStack gap={1}>
-      <b>Version {row.version}</b>
+      <b>Setup version {row.version}</b>
       {row.revisions.map((revision, i) => {
         const repo = revision.source.replace(/\/$/, '').replace(/\.git$/, '');
-        const url = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(repo)
-          ? repo + '/commit/' + revision.commit : null;
+        const url = commitUrl(revision.source, revision.commit);
         const pkg = row.packages.find(p => p.commit === revision.commit);
         const sha = revision.commit.slice(0, 8);
         return (
@@ -175,80 +217,93 @@ function Revision({ row }: { row: Row }) {
   );
 }
 
-export function Ranking({ report, link, navigate, preview = false }: {
-  report: Report; link?: (row: Row) => string; navigate: Navigate; preview?: boolean;
+export function Ranking({ report, link, navigate, preview = false, live = false }: {
+  report: Report; link?: (row: Row) => string | undefined; navigate: Navigate; preview?: boolean; live?: boolean;
 }) {
   const { rows, winnerId, comparable } = report;
-  const columns = metrics.map(metric => {
-    const values = rows.map(metric.value).filter((v): v is number => v !== null);
-    return { ...metric, min: Math.min(...values), max: Math.max(...values), complete: values.length === rows.length };
-  });
+  const award = report.award;
   const visible = preview ? rows.slice(0, 3) : rows;
+  const ranked = Boolean(rows[0]?.record);
+  const showDeltas = rows.some(row => row.reference);
+  const rawLabels = ['Passed ↑', 'Usable ↑', 'Median', 'Tokens', 'Spread'];
+  const tokenBasis = rows.some(row => row.reference?.tokenDelta != null);
 
   return (
     <table className="ranking" aria-label={link ? 'Configuration comparison' : 'Version comparison'}>
+      {comparable && !preview && <caption className="award-checks">
+        <HStack gap={3} wrap="wrap" vAlign="center">
+          <Text weight="semibold">{live ? 'Preview' : winnerId ? 'Winner' : 'Winner requirements'}</Text>
+          {award ? <>
+            <Text>{award.repeats >= award.minRepeats ? '✓' : '○'} Runs/task {award.repeats} · min {award.minRepeats}</Text>
+            <Text>{award.effect >= award.minEffect ? '✓' : '○'} Lead {Number(award.effect.toFixed(2))}{award.points ? ' pp' : '%'} · min {award.minEffect}{award.points ? ' pp' : '%'}</Text>
+            <Text>{award.consistent && award.p < award.alpha ? '✓' : '○'} p {Number(award.p.toPrecision(3))} · required &lt; {award.alpha}{!award.consistent ? ' · no task majority' : ''}</Text>
+          </> : <Text>{report.partial ? 'Incomplete overlap' : 'Beat every opponent'} · ≥5 runs/task · ≥10% lead · p &lt; 0.05</Text>}
+        </HStack>
+      </caption>}
       <thead>
         <tr>
-          <th scope="col">{link ? 'Configuration' : 'Version'}</th>
-          {columns.map(({ label, title, icon: Icon }) => (
-            <th scope="col" key={label} title={title}><HStack gap={1.5} vAlign="center"><Icon size={15} />{label}</HStack></th>
+          <th scope="col">{link ? 'Configuration' : 'Version'}{showDeltas && ' · vs Plain Pi'}</th>
+          {criteria.map(({ key, label, title }, i) => (
+            <th scope="col" key={key} title={showDeltas ? title : undefined}>{showDeltas ? label : rawLabels[i]}</th>
           ))}
-          <th scope="col" title="Sum of ranks, lower is better">Rank sum</th>
+          <th scope="col" title={ranked ? 'Wins, draws and losses against all opponents' : 'Eligible timing measurements'}>{ranked ? 'W–D–L' : 'Samples'}</th>
         </tr>
       </thead>
       <tbody>
-        {visible.map((row, i) => {
+        {visible.map(row => {
           const path = link?.(row);
-          const win = row.id === winnerId;
-          const position = 1 + rows.findIndex(r => r.score === row.score && r.duration.median === row.duration.median);
+          const win = row.id === winnerId && !row.evidence.unverified;
+          const position = 1 + rows.findIndex(r => r.score === row.score);
+          const lead = !win && comparable && !row.pending && position === 1 && rows[1]?.score !== row.score;
           const title = row.name;
-          const version = link ? <small className="version" title={row.revisions.map(r => r.commit).join(', ')}>v{row.version}{!preview && row.revisions.length === 1 && ' · ' + row.revisions[0].commit.slice(0, 7)}</small> : null;
+          const baseline = showDeltas && row.isReference && !row.reference && !row.pending;
+          const pair = row.reference;
+          const { passRate, usableRate, spread } = row.evidence;
+          const values = {
+            passes: percent(passRate == null ? null : 100 * passRate),
+            usable: percent(usableRate == null ? null : 100 * usableRate),
+            time: showDeltas ? percent(baseline && rows.some(r => r.reference?.timeDelta != null) ? 0 : pair?.timeDelta ?? null, true) : fmtDuration(ranked ? row.evidence.medianTime : row.duration.median),
+            tokens: showDeltas ? percent(baseline && tokenBasis ? 0 : pair?.tokenDelta ?? null, true)
+              : ranked ? row.evidence.medianTokens == null ? '—' : Math.round(row.evidence.medianTokens).toLocaleString('en-US')
+              : row.usage ? Math.round(row.usage.meanPerExecution).toLocaleString('en-US') : '—',
+            spread: fmtDuration(spread),
+          };
+          const version = !row.version ? null : link ? <small className="version" title={row.revisions.map(r => r.commit).join(', ')}>setup v{row.version}{!preview && row.revisions.length === 1 && ' · ' + row.revisions[0].commit.slice(0, 7)}</small> : null;
           return (
-            <tr key={row.id} className={[path ? 'linked' : '', row.provisional ? 'provisional-row' : ''].filter(Boolean).join(' ') || undefined}>
+            <tr key={row.id} className={[baseline ? 'reference-row' : '', (win && !live) || lead ? 'winner-row' : '', path ? 'linked' : '', row.provisional ? 'provisional-row' : ''].filter(Boolean).join(' ') || undefined}>
               <th scope="row">
                 <HStack gap={3} vAlign="center">
-                  {win ? <Trophy size={18} className="trophy" role="img" aria-label="Winner" />
-                    : <small className="position">{row.place ?? (comparable ? position : '–')}</small>}
+                  {(win && !live) || lead ? <Trophy size={18} className="trophy" role="img" aria-label={win && !live ? 'Winner' : 'Provisional leader'} />
+                    : <small className="position">{row.place ?? (comparable && !row.pending ? position : '–')}</small>}
                   <VStack gap={0}>
                     {path ? <a href={path} onClick={follow(navigate, path)}>{title} {version}</a>
-                      : <Revision row={row} />}
-                    {row.provisional && <Text type="supporting">Provisional — from the running job</Text>}
-                    {row.newest && (
-                      <Text type="supporting">
-                        Newest v{row.newest.version}: {fmtDuration(row.newest.duration.median)}
-                        {row.newest.deltaPct != null
-                          ? ` · ${row.newest.deltaPct > 0 ? '+' : ''}${row.newest.deltaPct}% ${row.newest.deltaPct >= 0 ? 'slower' : 'faster'} than v${row.version} on shared tests`
-                          : ' · no shared tests yet'}
-                      </Text>
-                    )}
+                      : link ? <b>{title} {version}</b> : <Revision row={row} />}
+                    {report.mixedModels && <Text type="supporting">{rowModelLabel(row)}</Text>}
                   </VStack>
+                  {(row.evidence.singles > 0 || row.evidence.unverified > 0) && (
+                    <small className="run-status-warning" role="img"
+                      aria-label="Limited evidence"
+                      title={row.evidence.singles + ' single measurements · ' + row.evidence.unverified + ' unverified'}>⚠</small>
+                  )}
                 </HStack>
               </th>
-              {columns.map(column => {
-                const value = column.value(row);
-                const best = comparable && column.complete && !column.isObservation && value === column.min;
-                const delta = value !== null && column.min > 0 ? Math.round((value / column.min - 1) * 100) : null;
+              {criteria.map(({ key, label }, index) => {
+                const decides = pair?.metric === key;
+                const won = decides && pair.advantage > 0;
+                const Icon = won ? Check : X;
                 return (
-                  <td key={column.label} className={best ? 'best' : undefined}>
-                    <small className="mobile-label">{column.label}</small>
-                    <HStack gap={2} vAlign="center">
-                      <i className="meter" aria-hidden="true">
-                        <i style={{ width: (value !== null && column.max > 0 ? value / column.max * 100 : 0) + '%' }} />
-                      </i>
-                      <strong title={value === null ? 'Unavailable' : column.format(value)}>
-                        {value === null ? '—' : column.format(value)}
-                        {best && <Check size={14} strokeWidth={2.8} role="img" aria-label="Best" />}
-                      </strong>
-                    </HStack>
-                    {!preview && comparable && column.complete && !column.isObservation && (
-                      <small className="difference">{best ? 'Best' : delta === null ? 'Above zero' : '+' + (delta || '<1') + '%'}</small>
-                    )}
+                  <td key={key} className={decides ? won ? 'deciding-win' : 'deciding-loss' : undefined}>
+                    <small className="mobile-label">{showDeltas ? label + (key === 'time' || key === 'tokens' ? ' vs Plain Pi' : '') : rawLabels[index]}</small>
+                    <strong>
+                      {row.pending && ranked ? '—' : values[key]}
+                      {decides && <Icon size={15} role="img" aria-label={won ? 'Deciding win' : 'Deciding loss'} />}
+                    </strong>
                   </td>
                 );
               })}
               <td className="score">
-                <small className="mobile-label">Rank sum</small>
-                <b className={win ? 'winning' : undefined}>{row.score ?? '—'}</b>
+                <small className="mobile-label">{ranked ? 'W–D–L' : 'Samples'}</small>
+                {row.record ? <RecordBar record={row.record} /> : <b>{ranked ? '—' : row.duration.executionCount}</b>}
                 {path && <ChevronRight size={16} aria-hidden="true" />}
               </td>
             </tr>
@@ -259,16 +314,42 @@ export function Ranking({ report, link, navigate, preview = false }: {
   );
 }
 
-function Basis({ report }: { report: Report }) {
-  const provisional = report.rows.filter(r => r.selection === 'coverage');
+export function Basis({ report }: { report: Report }) {
+  const first = report.rows[0]?.evidence;
+  const excluded = report.rows.reduce((n, row) => n + (row.observations?.excluded ?? 0), 0);
+  const compacted = report.rows.reduce((n, row) => n + (row.observations?.completed ?? 0), 0);
+  const measured = report.rows.some(row => row.observations?.measured);
   return (
     <HStack gap={2} wrap="wrap" vAlign="center" className="basis">
       <ShieldCheck size={16} />
-      {count(report.iterations, 'iteration')} · {report.matched} executions each
-      {verdict(report) && <strong>{verdict(report)}</strong>}
-      {provisional.length > 0 && <strong title={provisional.map(r => r.name).join(', ')}>
-        {count(provisional.length, 'version')} by coverage
-      </strong>}
+      {report.partial ? 'Partial coverage' : first && <>
+        {count(report.iterations, 'iteration')} · {first.verifiedTasks ?? 0}/{first.totalTasks} shared passes
+      </>}
+      {excluded > 0 && ' · ' + excluded + ' excluded for sleep'}
+      {measured && ' · ' + count(compacted, 'compaction')}
+    </HStack>
+  );
+}
+
+function Verdict({ report, versions = false, note }: { report: Report; versions?: boolean; note?: string }) {
+  const text = verdict(report);
+  if (report.comparable) {
+    const [first, second] = report.rows;
+    const tie = first.score === second?.score;
+    const status = report.observationsOnly || first.evidence.unverified ? 'Provisional' : tie ? '' : report.winnerId ? 'Winner' : 'Leader';
+    const { spread, medianTime } = first.evidence;
+    const highSpread = !tie && spread != null && medianTime != null && medianTime > 0 && spread / medianTime >= 0.1;
+    return <HStack className="result-intro verdict" gap={3} vAlign="center">
+      <Text weight="semibold">{tie ? 'Shared lead' : resultLabel(first, versions)}</Text>
+      <Text type="supporting">{[status, highSpread ? 'high spread' : ''].filter(Boolean).join(' · ')}</Text>
+    </HStack>;
+  }
+  if (!text) return null;
+  return (
+    <HStack className="result-intro verdict" gap={3} wrap="wrap" vAlign="center">
+      <Text weight="semibold">{text}</Text>
+      {report.matched > 0 && <Text type="supporting">{count(report.iterations, 'iteration')} · {report.matched} shared</Text>}
+      {note && <Text type="supporting">{note}</Text>}
     </HStack>
   );
 }
@@ -331,12 +412,14 @@ export function ResultsList({ tab, navigate }: { tab: 'groups' | 'tasks' | 'arch
                 </a>
                 {group.overall.rows.length ? (
                   <>
+                    <Verdict report={group.overall} />
                     <Ranking report={group.overall} preview navigate={navigate} link={row => groupPath(group.id, null, row.id)} />
                     <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2} className="group-foot">
                       <Basis report={group.overall} />
-                      {group.overall.rows.length > 3
-                        ? <a href={path} onClick={follow(navigate, path)}>All {group.overall.rows.length} configurations</a>
-                        : <time dateTime={group.createdAt}>Last run {shortDate(group.createdAt)}</time>}
+                      <HStack gap={2} vAlign="center">
+                        <time dateTime={group.createdAt}>Last run {shortDate(group.createdAt)}</time>
+                        {group.overall.rows.length > 3 && <a href={path} onClick={follow(navigate, path)}>All {group.overall.rows.length} configurations</a>}
+                      </HStack>
                     </HStack>
                   </>
                 ) : (
@@ -364,7 +447,7 @@ function TaskResults({ navigate, query }: { navigate: Navigate; query: string })
 
   return (
     <VStack gap={5}>
-      <Text type="supporting">The three best configurations for each task, pooled across all configuration groups. A row opens a measured execution.</Text>
+      <Text type="supporting">Top 3 per task · pooled across all groups</Text>
       <ErrorBanner error={error} onRetry={reload} />
       {loading && <Loading />}
       {data && !tasks.length && (
@@ -379,6 +462,7 @@ function TaskResults({ navigate, query }: { navigate: Navigate; query: string })
             <Heading level={2}>#{task.taskOrdinal} {task.title}</Heading>
             <Text type="supporting">{[task.setName, 'Problem ' + task.problemId].filter(Boolean).join(' · ')}</Text>
           </VStack>
+          <Verdict report={task.report} />
           <Ranking report={task.report} navigate={navigate} link={row => '/executions/' + row.executionIds[0]} />
           <Basis report={task.report} />
         </VStack>
@@ -402,20 +486,36 @@ function Evidence({ report, navigate, versions }: { report: Report; navigate: Na
     <Disclosure label="Measurements">
       {report.rows.map(row => (
         <VStack key={row.id} gap={1}>
-          <Text weight="semibold">{versions ? 'Version ' + row.version : row.name + ' · v' + row.version}</Text>
-          <Text>{row.modelId} · Pi {row.piVersion ?? 'unknown'}
-            {row.skills.map(s => ' · ' + s.folder + ' v' + s.version)}
+          <Text weight="semibold">{resultLabel(row, versions)}</Text>
+          <ObservationSummary data={row.observations} />
+          {row.id === report.winnerId && row.decision && <Text>{margin(report, versions)}</Text>}
+          <Text>{row.evidence.passed} passed · {row.evidence.incorrect} incorrect · {row.evidence.missing} missing · {row.evidence.unverified} unverified · {row.evidence.runFailures} run failures</Text>
+          <Text type="supporting">{row.evidence.singles} measured once · {row.evidence.verifiedTasks ?? 0}/{row.evidence.totalTasks} shared passes</Text>
+          {row.newest && <Text type="supporting">Newest setup v{row.newest.version} · {row.newest.provisional ? 'Running' : fmtDuration(row.newest.duration.median)}</Text>}
+          <Text>{rowModelLabel(row)} · Pi {row.piVersion ?? 'unknown'}
+            {row.skills.map(s => ' · skill ' + s.folder + ' v' + s.version)}
             {row.packages.map(p => ' · ' + p.slug + ' ' + p.version + ' (' + p.commit?.slice(0, 7) + ')')}
           </Text>
           <Text type="supporting">
             {count(row.duration.distinctIterationCount, 'iteration')} · {count(row.executionIds.length, 'execution')}
-            {Object.entries(row.exclusions).filter(([key]) => key !== 'normalized' && key !== 'unmatched').map(([reason, n]) => ' · ' + n + ' ' + reason.replaceAll('_', ' '))}
+            {Object.entries(row.exclusions).filter(([key]) => key !== 'normalized' && key !== 'unmatched' && key !== 'system_sleep').map(([reason, n]) => ' · ' + n + ' ' + reason.replaceAll('_', ' '))}
           </Text>
           {row.executionIds.length > 0 && (
-            <Text type="supporting">Time {fmtDuration(row.duration.min)} – {fmtDuration(row.duration.max)}
+            <Text type="supporting">Median {fmtDuration(row.duration.median)} · {fmtDuration(row.duration.min)} – {fmtDuration(row.duration.max)}
+              {row.usage && ' · ' + Math.round(row.usage.meanPerExecution).toLocaleString('en-US') + ' tokens'}
               {row.cost && ' · $' + row.cost.meanPerExecution.toFixed(4) + ' per execution'}
             </Text>
           )}
+          {row.newest && <Text type="supporting">
+            Newest setup v{row.newest.version}
+            {row.newest.skills?.map(s => ' · skill ' + s.folder + ' v' + s.version)}
+            {row.newest.provisional ? ' · Running' : row.newest.deltaPct == null ? ' · No shared timings'
+              : ' · ' + percent(row.newest.deltaPct, true) + ' median time on shared runs'}
+          </Text>}
+          {row.reference && <Text type="supporting">vs Plain Pi · {referenceSummary(row.reference)}</Text>}
+          {(row.loc || row.process) && <Text type="supporting">
+            Lines {row.loc?.median ?? '—'} · Errors {row.process?.toolErrors ?? '—'} · Tests {row.process?.testRuns ?? '—'} · Rework {row.process?.reworkEdits ?? '—'}
+          </Text>}
           {row.executionIds.length > 0 && (
             <details>
               <summary>Source executions</summary>
@@ -437,7 +537,7 @@ function ScopeRows({ group, navigate }: { group: Group; navigate: Navigate }) {
       <Heading level={2}>By task set</Heading>
       <VStack className="panel">
         {group.taskSets.map(set => {
-          const winner = leader(set.report);
+          const winner = leadingRow(set.report);
           const path = groupPath(group.id, set.key);
           const runs = group.runs.filter(run => run.setKey === set.key);
           return (
@@ -448,9 +548,9 @@ function ScopeRows({ group, navigate }: { group: Group; navigate: Navigate }) {
               </VStack>
               <VStack gap={1}>
                 <HStack gap={2} vAlign="center">
-                  {winner ? <><Trophy size={16} className="trophy" />{winner.name} · v{winner.version}</> : verdict(set.report)}
+                  {winner ? <>{set.report.winnerId ? <Trophy size={16} className="trophy" /> : '1 · '}{winner.name} · setup v{winner.version}</> : verdict(set.report)}
                 </HStack>
-                <Text type="supporting">{winner ? margin(set.report) : count(set.report.iterations, 'iteration')}</Text>
+                <Text type="supporting">{margin(set.report) || count(set.report.iterations, 'iteration')}</Text>
               </VStack>
               <ChevronRight size={18} />
             </a>
@@ -469,7 +569,7 @@ function DifficultyRows({ group, navigate }: { group: Group; navigate: Navigate 
       <Heading level={2}>By task difficulty</Heading>
       <VStack className="panel">
         {difficulties.map(d => {
-          const winner = leader(d.report);
+          const winner = leadingRow(d.report);
           const path = groupPath(group.id, null, undefined, d.difficulty);
           return (
             <a key={d.difficulty} className="scope-row" href={path} onClick={follow(navigate, path)}>
@@ -479,9 +579,9 @@ function DifficultyRows({ group, navigate }: { group: Group; navigate: Navigate 
               </VStack>
               <VStack gap={1}>
                 <HStack gap={2} vAlign="center">
-                  {winner ? <><Trophy size={16} className="trophy" />{winner.name} · v{winner.version}</> : verdict(d.report)}
+                  {winner ? <>{d.report.winnerId ? <Trophy size={16} className="trophy" /> : '1 · '}{winner.name} · setup v{winner.version}</> : verdict(d.report)}
                 </HStack>
-                <Text type="supporting">{winner ? margin(d.report) : count(d.report.iterations, 'iteration')}</Text>
+                <Text type="supporting">{margin(d.report) || count(d.report.iterations, 'iteration')}</Text>
               </VStack>
               <ChevronRight size={18} />
             </a>
@@ -492,48 +592,59 @@ function DifficultyRows({ group, navigate }: { group: Group; navigate: Navigate 
   );
 }
 
-type EqualizeEntry = {
-  versionId: string; version: number; setKey: string; setId: string | null; setName: string | null;
-  missingCount: number; missing: { ordinal: number; iteration: number }[];
-  recommended?: boolean; reason?: string;
+type BasisRow = {
+  versionId: string | null; version: number; isNewest?: boolean; isRepresentative: boolean;
+  unmeasured?: boolean; upstreamNewer?: boolean; provider?: string | null; modelId?: string | null;
+  coveragePct: number; missingCount: number; pendingCount: number; pendingJobIds: string[];
 };
 
-type MinimumVersion = {
-  versionId: string | null; version: number; isNewest: boolean; isRepresentative: boolean; unmeasured?: boolean;
-  coveragePct: number; coveredTasks: number; missingCount: number; missing: { ordinal: number; iteration: number }[];
-  pendingCount: number; pendingJobIds: string[];
-};
+function modelLabel(p: { provider?: string | null; modelId?: string | null }) {
+  return p.modelId ? `${p.provider ? p.provider + '/' : ''}${p.modelId}` : 'the group model';
+}
 
 function PendingJobs({ ids, navigate }: { ids: string[]; navigate: Navigate }) {
   return <>{ids.map((id, index) => (
     <span key={id}>{index ? ', ' : ''}<a href={'/jobs/' + id} onClick={follow(navigate, '/jobs/' + id)}>#{id.slice(0, 8)}</a></span>
   ))}</>;
 }
-type MinimumBasis = {
-  primarySet: { setKey: string; setId: string | null; setName: string | null; taskCount: number } | null;
-  versions: MinimumVersion[];
-  newestVersion: number | null;
-};
 
-function EqualizePanel({ group, config, navigate }: { group: Group; config: Row; navigate: Navigate }) {
-  const { data, error } = usePolling(() => apiGet<MinimumBasis>(
-    `/api/results/equalize-minimum?groupId=${encodeURIComponent(group.id)}&presetId=${encodeURIComponent(config.id)}`), 0);
+type MinimumBasis = {
+  primarySet: { equalBudgetsOnly?: boolean; setName: string | null; taskCount: number } | null;
+} & ({ versions: BasisRow[] } | { presets: (BasisRow & { presetId: string; presetName: string })[] });
+
+function EqualizePanel({ group, config, navigate, setKey, scope }: {
+  scope: string; setKey: string; group: Group; config?: Row; navigate: Navigate;
+}) {
+  const endpoint = config ? '/api/results/equalize-minimum' : '/api/results/equalize-group-minimum';
+  const params = { groupId: group.id, setKey, scope, ...(config && { presetId: config.id }) };
+  const { data, error } = usePolling(() => apiGet<MinimumBasis>(endpoint + '?' + new URLSearchParams(params)), 0);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  // Hidden until the backend serves the plan (e.g. before a restart).
-  if (error && !data) return null;
+  if (error && !data) return <ErrorBanner error={error} />;
   if (!data?.primarySet) return null;
-  if (config.versions.rows.length < 2 && !data.versions.some(v => v.unmeasured)) return null;
   const set = data.primarySet;
-  const needing = data.versions.filter(v => v.missingCount - (v.pendingCount ?? 0) > 0);
+  const rows = 'versions' in data ? data.versions.map(v => ({
+    ...v, key: v.versionId ?? (v.upstreamNewer ? 'upstream' : 'unmeasured'),
+    title: v.upstreamNewer ? 'New version upstream' : v.unmeasured ? 'New configuration'
+      : `Setup version ${v.version}${v.isNewest ? ' · newest' : v.isRepresentative ? ' · in use' : ''}`,
+    name: config?.name,
+  })) : data.presets.map(p => ({
+    ...p, key: p.presetId, name: p.presetName,
+    title: p.presetName + (p.unmeasured ? ' · new' : p.upstreamNewer ? ' · new version upstream' : ' setup v' + p.version)
+      + (p.isRepresentative ? ' · in use' : ''),
+  }));
+  const missing = rows.filter(v => v.missingCount > 0);
+  if (!missing.length) return null;
+  const needing = missing.filter(v => v.missingCount > v.pendingCount);
+  const totalExecutions = needing.reduce((sum, v) => sum + v.missingCount - v.pendingCount, 0);
 
   const create = async () => {
     if (busy || !needing.length) return;
     setBusy(true);
     setActionError(null);
     try {
-      await apiSend('/api/results/equalize-minimum', 'POST', { groupId: group.id, presetId: config.id });
+      await apiSend(endpoint, 'POST', params);
       setConfirming(false);
       navigate('/jobs');
     } catch (err) {
@@ -545,22 +656,22 @@ function EqualizePanel({ group, config, navigate }: { group: Group; config: Row;
 
   return (
     <VStack gap={3}>
-      <Heading level={2}>Equalize versions</Heading>
+      <Heading level={2}>Equalize {config ? 'versions' : 'configurations'}</Heading>
       <Text type="supporting">
-        Smallest fix first: in {set.setName}, every version needs two iterations on the same {count(set.taskCount, 'core task')}{' to share measurements. Coverage shows how far each version is; one action fills only the gaps.'}
+        {set.setName} · {rows[0].modelId} · {config ? count(set.taskCount, 'task') : 'newest versions'} · ≥5 per task · {count(totalExecutions, 'missing execution')}{set.equalBudgetsOnly ? ' · excludes legacy time limits' : ''}
       </Text>
       <ErrorBanner error={actionError} onRetry={() => setActionError(null)} />
       <VStack className="panel">
-        {data.versions.map(v => (
-          <HStack key={v.versionId ?? 'unmeasured'} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
+        {(config ? rows : missing).map(v => (
+          <HStack key={v.key} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
             <VStack className="row-title">
               <Text weight="semibold">
-                {v.unmeasured ? 'New configuration' : `Version ${v.version}${v.isNewest ? ' · newest' : ''}${v.isRepresentative && !v.isNewest ? ' · in use' : ''}`}
+                {v.title}
               </Text>
               <Text type="supporting">
-                {v.coveragePct}% coverage in {set.setName}
+                {v.upstreamNewer && !config ? 'New version at source' : `${v.coveragePct}% coverage in ${set.setName}`}
                 {v.missingCount === 0
-                  ? ' · minimum basis complete'
+                  ? ' · complete'
                   : v.pendingCount >= v.missingCount
                     ? <> · queued in <PendingJobs ids={v.pendingJobIds} navigate={navigate} /></>
                     : ` · needs ${count(v.missingCount - v.pendingCount, 'execution')}${v.pendingCount ? ` · ${count(v.pendingCount, 'execution')} already queued` : ''}`}
@@ -578,99 +689,16 @@ function EqualizePanel({ group, config, navigate }: { group: Group; config: Row;
         <ConfirmDialog
           isOpen
           title="Fix the comparison basis?"
-          body={`Creates ${count(needing.length, 'custom run')} in ${set.setName} (${needing.map(v => v.unmeasured ? `new configuration: ${count(v.missingCount - v.pendingCount, 'execution')}` : `v${v.version}: ${count(v.missingCount - v.pendingCount, 'execution')}`).join(', ')}) — the smallest set that gives every version two iterations on the same ${count(set.taskCount, 'core task')}. Each run uses its exact frozen version.`}
-          confirmLabel="Fix basis"
-          isBusy={busy}
-          onCancel={() => setConfirming(false)}
-          onConfirm={() => void create()}
-        />
-      )}
-    </VStack>
-  );
-}
-
-type GroupEqualizeEntry = EqualizeEntry & { presetId: string; presetName: string };
-
-type GroupMinimumPreset = {
-  presetId: string; presetName: string; versionId: string | null; version: number; isRepresentative: boolean; unmeasured?: boolean;
-  upstreamNewer?: boolean; newerSources?: string[];
-  coveragePct: number; coveredTasks: number; missingCount: number; missing: { ordinal: number; iteration: number }[];
-  pendingCount: number; pendingJobIds: string[];
-};
-type GroupMinimumBasis = {
-  primarySet: { setKey: string; setId: string | null; setName: string | null; taskCount: number } | null;
-  presets: GroupMinimumPreset[];
-};
-
-function GroupEqualizePanel({ group, navigate }: { group: Group; navigate: Navigate }) {
-  const { data, error } = usePolling(() => apiGet<GroupMinimumBasis>(
-    `/api/results/equalize-group-minimum?groupId=${encodeURIComponent(group.id)}`), 0);
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-  if (error && !data) return null;
-  if (!data?.primarySet) return null;
-  const set = data.primarySet;
-  const needing = data.presets.filter(p => p.missingCount > 0);
-  if (!needing.length) return null;
-  const uncovered = data.presets.filter(p => p.missingCount - (p.pendingCount ?? 0) > 0);
-
-  const create = async () => {
-    if (busy) return;
-    setBusy(true);
-    setActionError(null);
-    try {
-      await apiSend('/api/results/equalize-group-minimum', 'POST', { groupId: group.id });
-      setConfirming(false);
-      navigate('/jobs');
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <VStack gap={3}>
-      <Heading level={2}>Equalize configurations</Heading>
-      <Text type="supporting">
-        Each configuration enters with its newest version; a configuration without measurements yet, or whose
-        source has a newer version, runs its current setup. In {set.setName} every newest version needs two
-        iterations on the same {count(set.taskCount, 'core task')} to share measurements with the rest. One action
-        fills only those gaps, on each version's exact frozen configuration.
-      </Text>
-      <ErrorBanner error={actionError} onRetry={() => setActionError(null)} />
-      <VStack className="panel">
-        {data.presets.filter(p => p.missingCount > 0).map(p => (
-          <HStack key={p.presetId} className="manage-row" wrap="wrap" gap={3} vAlign="center" hAlign="between">
-            <VStack className="row-title">
-              <Text weight="semibold">{p.unmeasured ? `${p.presetName} · new` : p.upstreamNewer ? `${p.presetName} · new version upstream` : `${p.presetName} v${p.version}`}{p.isRepresentative ? ' · in use' : ''}</Text>
-              <Text type="supporting">
-                {p.upstreamNewer
-                  ? (p.pendingCount >= p.missingCount && p.missingCount > 0
-                      ? <>new version at source · queued in <PendingJobs ids={p.pendingJobIds} navigate={navigate} /></>
-                      : <>new version at source · needs {count(p.missingCount - p.pendingCount, 'execution')}{p.pendingCount ? ` · ${count(p.pendingCount, 'execution')} already queued` : ''}</>)
-                  : <>{p.coveragePct}% coverage in {set.setName}
-                {p.missingCount === 0
-                  ? ' · minimum basis complete'
-                  : p.pendingCount >= p.missingCount
-                    ? <> · queued in <PendingJobs ids={p.pendingJobIds} navigate={navigate} /></>
-                    : ` · needs ${count(p.missingCount - p.pendingCount, 'execution')}${p.pendingCount ? ` · ${count(p.pendingCount, 'execution')} already queued` : ''}`}</>}
-              </Text>
+          body={(
+            <VStack gap={2}>
+              <Text weight="semibold">{set.setName} · {count(totalExecutions, 'execution')} to run</Text>
+              <Text type="supporting">{count(set.taskCount, 'task')} · ≥5 per task · {count(needing.length, 'custom run')}</Text>
+              {needing.map(v => (
+                <Text key={v.key}>{v.name} {v.upstreamNewer ? '(new upstream)' : v.unmeasured ? '(new)' : 'setup v' + v.version} — {modelLabel(v)} — {count(v.missingCount - v.pendingCount, 'execution')}</Text>
+              ))}
+              <Text type="supporting">Each run uses its exact frozen version.</Text>
             </VStack>
-          </HStack>
-        ))}
-        {uncovered.length > 0 && (
-          <HStack className="group-foot" hAlign="end">
-            <Button label="Fix basis" variant="primary" isDisabled={busy} onClick={() => setConfirming(true)} />
-          </HStack>
-        )}
-      </VStack>
-      {confirming && (
-        <ConfirmDialog
-          isOpen
-          title="Fix the comparison basis?"
-          body={`Creates ${count(uncovered.length, 'custom run')} in ${set.setName} (${uncovered.map(p => (p.unmeasured || p.upstreamNewer) ? `${p.presetName} (new): ${count(p.missingCount - p.pendingCount, 'execution')}` : `${p.presetName} v${p.version}: ${count(p.missingCount - p.pendingCount, 'execution')}`).join(', ')}) — the smallest set that gives every newest version two iterations on the same ${count(set.taskCount, 'core task')}. Each run uses its exact frozen version.`}
+          )}
           confirmLabel="Fix basis"
           isBusy={busy}
           onCancel={() => setConfirming(false)}
@@ -692,21 +720,56 @@ function VersionSets({ group, config, navigate }: { group: Group; config: Row; n
       <VStack className="panel">
         {sets.map(({ set, report }) => {
           const path = groupPath(group.id, set.key, config.id);
-          const winner = leader(report);
+          const winner = leadingRow(report);
           return (
             <a className="scope-row" key={set.key} href={path} onClick={follow(navigate, path)}>
               <VStack gap={1}><b>{set.name}</b>
-                <Text type="supporting">{report.rows.map(r => 'v' + r.version).join(' · ')}</Text>
+                <Text type="supporting">{report.rows.map(r => 'setup v' + r.version).join(' · ')}</Text>
               </VStack>
               <VStack gap={1}>
-                <Text>{winner ? 'Version ' + winner.version + ' won.' : report.rows.length === 1 ? 'One version' : verdict(report)}</Text>
-                <Text type="supporting">{winner ? margin(report, true) : count(report.iterations, 'iteration')}</Text>
+                <Text>{winner ? 'Setup version ' + winner.version + (report.winnerId === winner.id ? ' won.' : ' leads.') : report.rows.length === 1 ? 'One version' : verdict(report)}</Text>
+                <Text type="supporting">{margin(report, true) || count(report.iterations, 'iteration')}</Text>
               </VStack>
               <ChevronRight size={18} />
             </a>
           );
         })}
       </VStack>
+    </VStack>
+  );
+}
+
+function SleepRecovery({ run, preset, navigate }: { run: Run; preset?: string; navigate: Navigate }) {
+  const [selection, select] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ids = (run.sleepRetries ?? []).filter(e => !preset || e.preset === preset).map(e => e.id);
+  if (!ids.length) return null;
+
+  async function retry() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiSend('/api/jobs/' + run.id + '/equalize-sleep', 'POST', { executionIds: selection });
+      navigate('/jobs/' + run.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      select([]);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <VStack gap={2}>
+      <HStack wrap="wrap" vAlign="center" gap={2}>
+        <Text weight="semibold">Equalise · {run.name} · {fmtDate(run.createdAt)}</Text>
+        <Button label={'Retry ' + ids.length + ' affected by sleep'} onClick={() => select(ids)} />
+      </HStack>
+      <ErrorBanner error={error} />
+      {selection.length > 0 && <ConfirmDialog isOpen title="Retry affected executions?"
+        body={<Text>{run.name} · {selection.length} provider runs with the original configurations</Text>}
+        confirmLabel="Retry" isBusy={busy} onCancel={() => select([])} onConfirm={() => void retry()} />}
     </VStack>
   );
 }
@@ -726,7 +789,7 @@ function RunRows({ runs, config, navigate }: { runs: Run[]; config?: Row; naviga
                 <Text type="supporting">{fmtDate(run.createdAt)}</Text>
               </VStack>
               <HStack gap={2} wrap="wrap" vAlign="center">
-                <JobStatusBadge status={run.status} />
+                <JobStatus status={run.status} />
                 <Text type="supporting">{run.successful}/{run.planned} succeeded in job</Text>
                 <RerunSameTestButton jobId={run.id} navigate={navigate} status={run.status} />
               </HStack>
@@ -768,10 +831,6 @@ export function GroupResultsPage({ groupKey, setKey, presetId, difficulty: diffi
   const params = new URLSearchParams({ groupId: group.id });
   if (set) params.set('taskSetId', set.id);
   if (config) params.set('presetId', config.id);
-  const primarySetId = set?.id
-    ?? [...group.taskSets].sort((a, b) =>
-      group.runs.filter(r => r.setKey === b.key).length - group.runs.filter(r => r.setKey === a.key).length)[0]?.id;
-  const selected = leader(report);
 
   return (
     <VStack gap={5} key={groupPath(group.id, setKey, presetId ?? undefined, difficultyParam ?? undefined)}>
@@ -779,13 +838,9 @@ export function GroupResultsPage({ groupKey, setKey, presetId, difficulty: diffi
       <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
         <PageHeader title={config?.name ?? set?.name ?? difficulty?.difficulty ?? group.name}
           description={config ? count(report.rows.length, 'version') + ' · ' + count(runs.length, 'run')
-            : set ? count(runs.length, 'run') + ' · ' + group.modelId
-            : difficulty ? count(difficulty.taskCount, 'task') + ' · ' + group.modelId : summary(group)} />
+            : set ? count(runs.length, 'run') + ' · ' + (set.modelIds?.join(' · ') || group.modelId)
+            : difficulty ? count(difficulty.taskCount, 'task') + ' · ' + ([...new Set(difficulty.report.rows.map(r => r.modelId).filter(Boolean))].join(' · ') || group.modelId) : summary(group)} />
         {group.groupId && <Button label="Set up run" icon={<Play size={16} />} onClick={() => navigate('/run?' + params)} />}
-        {group.groupId && (
-          <Button label="Re-run with different model" variant="secondary"
-            onClick={() => navigate('/run?groupId=' + group.id + (primarySetId ? '&taskSetId=' + primarySetId : '') + '&iterations=2')} />
-        )}
       </HStack>
       <ErrorBanner error={error} onRetry={reload} />
       {!report.rows.length ? (
@@ -799,39 +854,34 @@ export function GroupResultsPage({ groupKey, setKey, presetId, difficulty: diffi
               <MethodButton />
             </HStack>
             <VStack className="panel">
-              <HStack className="result-intro" gap={2} wrap="wrap" vAlign="center">
-                {selected ? <><Trophy className="trophy" size={19} />
-                  <Text weight="semibold">{config ? 'Version ' + selected.version : selected.name + ' v' + selected.version} won.</Text>
-                  <Text type="body">{margin(report, Boolean(config))}</Text></>
-                  : <Text weight="semibold">{report.rows.length === 1 ? 'One ' + (config ? 'version' : 'configuration') + ' recorded' : verdict(report)}</Text>}
-              </HStack>
+              <Verdict report={report} versions={Boolean(config)} />
               <Ranking report={report} link={config ? undefined : row => groupPath(group.id, setKey, row.id, difficultyParam ?? undefined)} navigate={navigate} />
-              <HStack className="group-foot"><Basis report={report} /></HStack>
+              {report.comparable && <HStack className="group-foot"><Basis report={report} /></HStack>}
             </VStack>
-            {config && !set && !report.matched && (
-              <Text type="supporting">No shared measurements across all versions: each version ran its own task sets, so these numbers are per-version observations. Choose a task set below to compare the versions tested together.</Text>
-            )}
-            {report.rows.some(r => r.selection === 'coverage') &&
-              <Text type="supporting">{report.rows.filter(r => r.selection === 'coverage').map(r => r.name + ' v' + r.version).join(', ')} enters by coverage: its versions could not be ranked against each other (they lack two shared iterations), so the version with at least two iterations and the most measurements represents it. Open the configuration for details, or bring its newest version up to speed below.</Text>}
-            {config && <Text type="supporting">The {set ? 'task set' : 'group'} uses v{config.version}.
-              {' '}{config.selection === 'coverage' ? 'It has the most measurements. There is too little overlap to name a best version.'
-                : config.selection === 'tie' ? 'It shares first place.' : ''}</Text>}
-            {config && report.rows.some(r => r.revisions.length) && <Text type="supporting">
-              Version numbers follow first use of a full configuration. Git dates and package releases refer to the tested sources.
-            </Text>}
           </VStack>
-          {config && !set && !difficulty && <EqualizePanel group={group} config={config} navigate={navigate} />}
-          {!config && !set && !difficulty && <GroupEqualizePanel group={group} navigate={navigate} />}
-          {!config && !set && !difficulty && <DifficultyRows group={group} navigate={navigate} />}
+          {!set && !difficulty && group.byModel?.map(({modelId, report}) => {
+            const scoped = config ? report.rows.find(r => r.id === config.id)?.versions : report;
+            return scoped && <VStack key={modelId} gap={2}>
+              <Heading level={2}>{modelId}</Heading>
+              <VStack className="panel"><Ranking report={scoped} navigate={navigate} link={config ? undefined : r => groupPath(group.id, null, r.id)} /></VStack>
+            </VStack>;
+          })}
           {!config && !set && !difficulty && <ScopeRows group={group} navigate={navigate} />}
-          {config && !set && !difficulty && group.taskSets.length > 1 && <VersionSets group={group} config={config} navigate={navigate} />}
+          {!config && !set && !difficulty && <DifficultyRows group={group} navigate={navigate} />}
+          {config && !set && !difficulty && group.taskSets.length > 0 && <VersionSets group={group} config={config} navigate={navigate} />}
+          {!difficulty && runs.map(run => <SleepRecovery key={run.id} run={run} preset={config?.id} navigate={navigate} />)}
+          {!difficulty && (set ? [set] : group.taskSets).flatMap(s =>
+            (s.scopes ?? [{ id: '' }]).map(env => (
+              <EqualizePanel key={JSON.stringify([s.key, env.id, config?.id])} scope={env.id}
+                setKey={s.key} group={group} config={config} navigate={navigate} />
+            )))}
+          {set && <RunRows runs={runs} config={config} navigate={navigate} />}
           <Evidence report={report} versions={Boolean(config)} navigate={navigate} />
           {config && (
             <Disclosure label="Compare saved skills and extensions in this group">
               <SkillVersionsPanel groupId={group.id} navigate={navigate} />
             </Disclosure>
           )}
-          <RunRows runs={runs} config={config} navigate={navigate} />
         </>
       )}
     </VStack>

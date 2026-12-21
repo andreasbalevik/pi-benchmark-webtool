@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { sampleTopics, difficulties } from '../src/topic-sampling.mjs';
+import { sampleTopics, sampleBalanced, difficulties } from '../src/topic-sampling.mjs';
 
 const problem = (problemId, topics, difficulty = 'Hard') => ({ problemId, topics, difficulty });
 
@@ -18,6 +18,20 @@ test('sample two per topic for each difficulty or for one selected level', () =>
       assert.ok(row.problemIds.every(id => id.startsWith(row.difficulty)));
     }
   }
+});
+
+test('sample evenly across difficulties, then fill from remaining pools', () => {
+  const tasks = [
+    ...Array.from({ length: 2 }, (_, i) => problem('Easy' + i, [], 'Easy')),
+    ...Array.from({ length: 5 }, (_, i) => problem('Medium' + i, [], 'Medium')),
+    ...Array.from({ length: 3 }, (_, i) => problem('Hard' + i, [], 'Hard')),
+  ];
+  const picked = sampleBalanced(tasks, difficulties, 7);
+  assert.deepEqual(picked.difficultyCounts, { Easy: 2, Medium: 3, Hard: 2 });
+  assert.equal(new Set(picked.problemIds).size, 7);
+  const all = sampleBalanced(tasks, difficulties, 99);
+  assert.equal(all.problemIds.length, 10);
+  assert.deepEqual(all.difficultyCounts, { Easy: 2, Medium: 5, Hard: 3 });
 });
 
 test('move a shared problem to cover a topic that would otherwise be skipped', () => {

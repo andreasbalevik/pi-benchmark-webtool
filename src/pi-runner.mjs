@@ -1,3 +1,5 @@
+import { compactionStats } from './observations.mjs';
+import { usageCollector } from './usage.mjs';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
@@ -29,17 +31,20 @@ export function buildPiArgs(config, stagedExtensionPaths = [], stagedSkillPaths 
   return args;
 }
 
-// Which staged skill roots a tool call actually loads: reading the
-// SKILL.md file (absolute staged path or workspace-relative) counts, a
-// bare directory listing does not. Returns root names (folder names).
+// A start identifies a candidate only. Confirm it on the matching successful end.
 export function skillRootUsed(record, skillPaths = []) {
-  if (!record || record.type !== 'tool_execution_start') return [];
-  const argsText = JSON.stringify(record.args ?? {});
-  const toolName = String(record.toolName ?? '');
-  if (!argsText.includes('SKILL.md') && !toolName.includes('skill')) return [];
-  return skillPaths
-    .filter((p) => argsText.includes(p) || argsText.includes(`.bench/skills/${path.basename(p)}/`))
-    .map((p) => path.basename(p));
+  if (record?.type !== 'tool_execution_start') return [];
+  let file;
+  if (record.toolName === 'read') file = record.args?.path;
+  if (record.toolName === 'bash') {
+    const cat = /^cat\s+(?:--\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))$/.exec(record.args?.command?.trim());
+    file = cat?.[1] ?? cat?.[2] ?? cat?.[3];
+  }
+  if (typeof file !== 'string' || path.basename(file) !== 'SKILL.md') return [];
+  return skillPaths.filter(root => {
+    const target = path.isAbsolute(file) ? root : path.join('.bench', 'skills', path.basename(root));
+    return path.normalize(file) === path.join(target, 'SKILL.md');
+  }).map(root => path.basename(root));
 }
 
 function killGroup(proc, signal) {
@@ -197,12 +202,12 @@ export class PiRunner {
     }
   }
 
-  async run({ configArgs, cwd, taskText, timeoutMs = 600000, stallTimeoutMs = 0, onActivity = undefined, signal = undefined, skillPaths = [] }) {
+  async run({ configArgs, cwd, taskText, followUps = [], beforePrompt, timeoutMs = 600000, stallTimeoutMs = 0, onActivity = undefined, signal = undefined, skillPaths = [] }) {
     const rpc = new RpcProcess(this.bin, this.prefixArgs, configArgs, cwd);
     let userText = null;
+    const userTexts = [];
     let assistantText = '';
-    let usage = null;
-    let cost = null;
+    const consumption = usageCollector();
     let stopReason = null;
     let errorMessage = null;
     let promptDisposition = null;
@@ -228,6 +233,7 @@ export class PiRunner {
         || /\bcargo test\b/i.test(command) || /\bmvn\b/i.test(command) || /\bgradle\b/i.test(command)
         || /[\w./-]*Test\b/.test(command) || /\btest_/i.test(command));
 
+    const compactTimes = [];
     rpc.onRecord = (record) => {
       const now = Date.now();
       lastActivityAt = now;
@@ -239,21 +245,25 @@ export class PiRunner {
       }
       activity.lastRecordAt = now;
       activity.records += 1;
+      consumption.observe(record);
+      if (['compaction_end', 'auto_compaction_end'].includes(record.type)) compactTimes.push(new Date(now).toISOString());
       if (record.type === 'turn_start') activity.turns += 1;
       if (record.type === 'tool_execution_start' && record.toolCallId) {
-        for (const root of skillRootUsed(record, skillPaths)) skillRootsLoaded.add(root);
         const toolName = record.toolName ?? '';
         const isTest = toolName === 'bash' && isTestCommand(record.args?.command);
         if (isTest) activity.testRuns += 1;
         if (toolName === 'write') activity.writes += 1;
         if (toolName === 'edit') activity.edits += 1;
         if ((toolName === 'write' || toolName === 'edit') && activity.seenToolError) activity.reworkEdits += 1;
-        activity.openTools.set(record.toolCallId, { startedAt: now, isTest });
+        activity.openTools.set(record.toolCallId, { startedAt: now, isTest, skillRoots: skillRootUsed(record, skillPaths) });
       }
       if (record.type === 'tool_execution_end' && record.toolCallId && activity.openTools.has(record.toolCallId)) {
         const open = activity.openTools.get(record.toolCallId);
         activity.toolDurationsMs.push(now - open.startedAt);
         activity.openTools.delete(record.toolCallId);
+        if (record.isError === false && !record.result?.isError) {
+          for (const root of open.skillRoots) skillRootsLoaded.add(root);
+        }
         if (record.isError) {
           activity.toolErrors += 1;
           activity.seenToolError = true;
@@ -262,11 +272,12 @@ export class PiRunner {
       }
       if (record.type === 'message_end' && record.message) {
         const message = record.message;
-        if (message.role === 'user') userText = textOfContent(message.content);
+        if (message.role === 'user') {
+          userText = textOfContent(message.content);
+          userTexts.push(userText);
+        }
         if (message.role === 'assistant') {
           assistantText = textOfContent(message.content);
-          if (message.usage) usage = message.usage;
-          if (message.usage?.cost) cost = message.usage.cost;
           if (message.stopReason) stopReason = message.stopReason;
           if (message.errorMessage) errorMessage = message.errorMessage;
         }
@@ -283,7 +294,6 @@ export class PiRunner {
       }
     };
 
-    const settledPromise = new Promise((resolve) => { rpc.settled = resolve; });
     let killTimer = null;
     const forceKillSoon = (ms) => {
       if (killTimer) return;
@@ -322,14 +332,18 @@ export class PiRunner {
     }
 
     try {
-      const response = await rpc.request({ id: 'prompt-1', type: 'prompt', message: taskText }, 30000);
-      if (!response.success) {
-        promptError = response.error ?? 'prompt rejected';
-      } else {
+      // Keep the same RPC session and deadline across the scripted turns.
+      for (const [i, message] of [taskText, ...followUps].entries()) {
+        if (abortRequested || timedOut) break;
+        if (beforePrompt) await beforePrompt(i);
+        const settled = new Promise(resolve => { rpc.settled = () => resolve(true); });
+        const response = await rpc.request({ id: 'prompt-' + (i + 1), type: 'prompt', message }, 30000);
+        if (!response.success) { promptError = response.error ?? 'prompt rejected'; break; }
         promptDisposition = response.data?.disposition ?? null;
-      }
-      if (!promptError && promptDisposition !== 'handled') {
-        await Promise.race([settledPromise, rpc.exitPromise]);
+        if (promptDisposition === 'handled') break;
+        const done = await Promise.race([settled, rpc.exitPromise.then(() => false)]);
+        if (!done) { promptError = 'Pi exited before completing the prompt'; break; }
+        if (rpc.settledAborted || (stopReason && stopReason !== 'stop')) break;
       }
     } catch (err) {
       promptError = promptError ?? err.message;
@@ -346,7 +360,10 @@ export class PiRunner {
     const exit = (await rpc.waitExit(2000)) ?? { code: null };
     const sortedTools = [...activity.toolDurationsMs].sort((a, b) => a - b);
     const toolAt = (p) => (sortedTools.length ? sortedTools[Math.min(sortedTools.length - 1, Math.floor(p * sortedTools.length))] : null);
+    const { usage, cost, stats } = consumption.summary();
     const activityStats = {
+      compaction: compactionStats(rpc.transcript, compactTimes),
+      ...stats,
       records: activity.records,
       toolCalls: sortedTools.length,
       medianToolMs: sortedTools.length
@@ -379,7 +396,7 @@ export class PiRunner {
       promptDisposition,
       promptError,
       spawnError: rpc.spawnError ? rpc.spawnError.message : null,
-      userText,
+      userText, userTexts,
       assistantText,
       usage,
       cost,

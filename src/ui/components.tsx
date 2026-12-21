@@ -1,5 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
+import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog } from '@astryxdesign/core/Dialog';
@@ -9,6 +8,20 @@ import { Link } from '@astryxdesign/core/Link';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
+
+export function follow(navigate: (path: string) => void, path: string) {
+  return (event: MouseEvent) => {
+    if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
+    event.preventDefault();
+    navigate(path);
+  };
+}
+
+export function commitUrl(source: string | null | undefined, commit?: string) {
+  if (!source || !commit) return null;
+  const repo = source.replace(/\/$/, '').replace(/\.git$/, '');
+  return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(repo) ? `${repo}/commit/${commit}` : null;
+}
 
 export function Breadcrumb({ items, navigate }: {
   items: { label: string; path?: string }[];
@@ -20,7 +33,7 @@ export function Breadcrumb({ items, navigate }: {
         <HStack key={`${item.label}-${i}`} gap={2} vAlign="center">
           {i > 0 ? <Text type="supporting">/</Text> : null}
           {item.path ? (
-            <Link href={item.path} onClick={(e) => { e.preventDefault(); navigate(item.path!); }}>{item.label}</Link>
+            <Link href={item.path} onClick={follow(navigate, item.path)}>{item.label}</Link>
           ) : (
             <Text type="supporting" weight="semibold">{item.label}</Text>
           )}
@@ -51,21 +64,32 @@ export const EXEC_STATUS_LABEL: Record<string, string> = {
   interrupted: 'Interrupted during run',
 };
 
-const JOB_VARIANT: Record<string, any> = {
-  waiting: 'neutral', running: 'info', cancelling: 'warning',
-  completed: 'success', partly_completed: 'warning', cancelled: 'error', interrupted: 'warning',
-};
-const EXEC_VARIANT: Record<string, any> = {
-  planned: 'neutral', running: 'info', succeeded: 'success', failed: 'error',
-  timed_out: 'warning', aborted: 'warning', cancelled: 'neutral', interrupted: 'warning',
+type Tone = 'secondary' | 'accent' | 'warning' | 'success' | 'error';
+
+const statusColors: Record<string, Tone> = {
+  running: 'accent', cancelling: 'warning', completed: 'success', partly_completed: 'warning',
+  cancelled: 'secondary', interrupted: 'warning', succeeded: 'success', failed: 'error',
+  timed_out: 'warning', aborted: 'warning',
 };
 
-export function JobStatusBadge({ status }: { status: string }) {
-  return <Badge variant={JOB_VARIANT[status] ?? 'neutral'} label={JOB_STATUS_LABEL[status] ?? status} />;
+export function StatusText({ children, color = 'secondary' }: { children: ReactNode; color?: Tone }) {
+  return <Text type="supporting" weight="semibold" color={color}>{children}</Text>;
 }
 
-export function ExecStatusBadge({ status }: { status: string }) {
-  return <Badge variant={EXEC_VARIANT[status] ?? 'neutral'} label={EXEC_STATUS_LABEL[status] ?? status} />;
+export function JobStatus({ status }: { status: string }) {
+  return <StatusText color={statusColors[status]}>{JOB_STATUS_LABEL[status] ?? status}</StatusText>;
+}
+
+export function ExecStatus({ status }: { status: string }) {
+  return <StatusText color={statusColors[status]}>{EXEC_STATUS_LABEL[status] ?? status}</StatusText>;
+}
+
+export function SetupForm({ children }: { children: ReactNode }) {
+  return <VStack maxWidth={720} gap={5}>{children}</VStack>;
+}
+
+export function FormPanel({ children }: { children: ReactNode }) {
+  return <VStack className="panel" gap={4} padding={5}>{children}</VStack>;
 }
 
 export function fmtDate(iso: string | null | undefined): string {
@@ -136,7 +160,7 @@ export function EmptyNotice({
   title: string; description?: string; actionLabel?: string; onAction?: () => void;
 }) {
   return (
-    <VStack gap={2} hAlign="center" padding={6}>
+    <VStack className="panel" gap={2} hAlign="center" padding={6}>
       <Heading level={2}>{title}</Heading>
       {description ? <Text type="body">{description}</Text> : null}
       {actionLabel && onAction ? <Button label={actionLabel} variant="primary" size="sm" onClick={onAction} /> : undefined}
@@ -151,7 +175,7 @@ export function NativeSelect({
 }) {
   return (
     <label className="field-label">
-      <Text weight="medium">{label}</Text>
+      <Text type="label" color="secondary">{label}</Text>
       <select
         aria-label={label}
         value={value}
@@ -238,7 +262,7 @@ export function HelpDialog({ isOpen, onClose }: { isOpen: boolean; onClose: () =
           <Text type="body" weight="semibold">Task sets</Text>
           <Text type="body">An ordered set of tasks. Run an entire group or one of its configurations on a task set. Results compare shared inputs across task sets.</Text>
           <Text type="body" weight="semibold">Reference</Text>
-          <Text type="body">In a full group, plain Pi without extensions runs first. Other time limits derive from its median per task (2×, floored, capped).</Text>
+          <Text type="body">Plain Pi is the reference. New runs rotate the starting order and use equal time limits.</Text>
           <Text type="body" weight="semibold">Archive</Text>
           <Text type="body">Deleting a group archives its runs under Results → Archived. Running the same setup again retrieves them.</Text>
           <Text type="body" weight="semibold">Stalled executions</Text>
@@ -248,7 +272,7 @@ export function HelpDialog({ isOpen, onClose }: { isOpen: boolean; onClose: () =
           <Text type="body" weight="semibold">Skill and extension versions</Text>
           <Text type="body">Open a configuration in Results to compare versions and inspect saved skill or extension changes. Each version represents the settings and files used during a run. New runs use current settings.</Text>
         </VStack>
-        <HStack gap={2} hAlign="end">
+        <HStack gap={2} hAlign="end" wrap="wrap">
           <Button label="Close" variant="secondary" onClick={onClose} />
         </HStack>
       </VStack>
@@ -257,26 +281,26 @@ export function HelpDialog({ isOpen, onClose }: { isOpen: boolean; onClose: () =
 }
 
 export function ConfirmDialog({
-  isOpen, title, body, confirmLabel, onCancel, onConfirm, isBusy = false,
+  isOpen, title, body, confirmLabel, onCancel, onConfirm, isBusy = false, isDestructive = false,
 }: {
-  isOpen: boolean; title: string; body: string; confirmLabel: string;
-  onCancel: () => void; onConfirm: () => void; isBusy?: boolean;
+  isOpen: boolean; title: string; body: ReactNode; confirmLabel: string;
+  onCancel: () => void; onConfirm: () => void; isBusy?: boolean; isDestructive?: boolean;
 }) {
   return (
     <Dialog isOpen={isOpen} onOpenChange={(open) => { if (!open && !isBusy) onCancel(); }} purpose="form">
       <VStack gap={3}>
         <Heading level={2}>{title}</Heading>
-        <Text type="body">{body}</Text>
-        <HStack gap={2} hAlign="end">
+        {typeof body === 'string' ? <Text type="body">{body}</Text> : body}
+        <HStack gap={2} hAlign="end" wrap="wrap">
           <Button label="Cancel" variant="secondary" isDisabled={isBusy} onClick={onCancel} />
-          <Button label={confirmLabel} variant="destructive" isLoading={isBusy} onClick={onConfirm} />
+          <Button label={confirmLabel} variant={isDestructive ? 'destructive' : 'primary'} isLoading={isBusy} onClick={onConfirm} />
         </HStack>
       </VStack>
     </Dialog>
   );
 }
 
-export function usePolling<T>(load: () => Promise<T>, intervalMs: number, active = true) {
+export function usePolling<T>(load: () => Promise<T>, intervalMs: number, active = true, requestKey = '') {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -307,18 +331,11 @@ export function usePolling<T>(load: () => Promise<T>, intervalMs: number, active
       window.removeEventListener('focus', onVisible);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reloadKey, active, intervalMs]);
+  }, [reloadKey, active, intervalMs, requestKey]);
 
   return { data, error, loading, reload: () => setReloadKey((k) => k + 1) };
 }
 
 export function CodeBlock({ text }: { text: string }) {
-  return (
-    <pre style={{
-      whiteSpace: 'pre-wrap', wordBreak: 'break-word', overflowX: 'auto',
-      background: 'var(--color-background-surface)', border: '1px solid var(--color-border)',
-      borderRadius: 'var(--radius-card, 12px)', padding: 'var(--spacing-3, 12px)',
-      fontSize: 13, lineHeight: 1.5, margin: 0,
-    }}>{text}</pre>
-  );
+  return <pre className="bench-code">{text}</pre>;
 }

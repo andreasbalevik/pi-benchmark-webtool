@@ -1,3 +1,5 @@
+import { keepAwake, powerHistory } from './observations.mjs';
+import { catalog, seed, stage, identity, revision, verifyTask } from './real-world/index.mjs';
 import express from 'express';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -6,25 +8,17 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { difficulties, sampleTopics } from './topic-sampling.mjs';
+import { difficulties, sampleTopics, sampleBalanced } from './topic-sampling.mjs';
 import { Corpus, FORMATTER_VERSION, formatTaskText } from './corpus.mjs';
 import { Store, newId, nowIso } from './store.mjs';
 import { PiRunner, BASELINE, buildPiArgs } from './pi-runner.mjs';
-import { canonicalStringify, executionIdFor, sha256, summarizeExecutions, compareJob, median, jobNormalization, partitionArchivedJobs, skillVersionOrder, versionedSkillVersions, skillAndExtensionVersions, taskActivityStats, presetCoverage } from './reports.mjs';
-import { dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, minimumBasisPlan, groupMinimumBasisPlan, versionSource, pendingCoverage, pendingForVersion, projectedComparison } from './dashboard.mjs';
-import { verifySolution } from './verify.mjs';
+import { isPlainPiSnapshot, canonicalStringify, executionIdFor, sha256, compareJob, jobNormalization, partitionArchivedJobs, skillVersionOrder, versionedSkillVersions, instructionVersionOrder, skillAndExtensionVersions, taskActivityStats, presetCoverage } from './reports.mjs';
+import { comparisonScope, planningJobs, dashboardResults, taskResults, equalizationPlan, groupEqualizationPlan, firstIterationPerTask, minimumBasisPlan, groupMinimumBasisPlan, versionSource, pendingCoverage, pendingForVersion, remainingSlots, projectedComparison } from './dashboard.mjs';
+import { verifySolution, stubEntry } from './verify.mjs';
 import { zipArchive } from './zip.mjs';
 
 const JOB_STATUSES = ['waiting', 'running', 'cancelling', 'completed', 'partly_completed', 'cancelled', 'interrupted'];
 
-// Non-reference configurations get a per-task time limit derived from the
-// reference configuration (first in the job): factor × its median duration
-// for that task, floored and capped. Without a reference time the cap
-// (the configured limit) applies unchanged.
-export function referenceTimeoutMs(referenceMedianMs, capMs, factor = 2, minMs = 30000) {
-  if (!referenceMedianMs || !Number.isFinite(referenceMedianMs) || referenceMedianMs <= 0) return capMs;
-  return Math.min(capMs, Math.max(minMs, Math.round(referenceMedianMs * factor)));
-}
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export function resolveSettings(overrides = {}) {
@@ -42,10 +36,8 @@ export function resolveSettings(overrides = {}) {
     piBin: overrides.piBin ?? process.env.BENCH_PI_BIN ?? 'pi',
     piPrefixArgs: overrides.piPrefixArgs ?? (process.env.BENCH_PI_PREFIX_ARGS ? JSON.parse(process.env.BENCH_PI_PREFIX_ARGS) : []),
     timeLimitS: overrides.timeLimitS ?? Number(process.env.BENCH_TIME_LIMIT_S ?? 600),
-    referenceTimeoutFactor: overrides.referenceTimeoutFactor ?? Number(process.env.BENCH_REFERENCE_TIMEOUT_FACTOR ?? 2),
-    referenceTimeoutMinS: overrides.referenceTimeoutMinS ?? Number(process.env.BENCH_REFERENCE_TIMEOUT_MIN_S ?? 30),
     stallTimeoutS: overrides.stallTimeoutS ?? Number(process.env.BENCH_STALL_TIMEOUT_S ?? 90),
-    limits: overrides.limits ?? { cpus: 2, memoryMb: 2048, pidMax: 256, timeLimitS: Number(process.env.BENCH_TIME_LIMIT_S ?? 600) },
+    limits: overrides.limits ?? { cpus: 2, memoryMb: 2048, pidMax: 256, timeLimitS: overrides.timeLimitS ?? Number(process.env.BENCH_TIME_LIMIT_S ?? 600) },
     dev: overrides.dev ?? process.env.BENCH_DEV === '1',
     publicDir: overrides.publicDir ?? path.join(rootDir, 'public'),
   };
@@ -203,7 +195,7 @@ async function validateSkillPaths(settings, skillPaths) {
 // Capture seed files plus recursively imported local files. Each seed carries
 // its own base directory (mapped extension dir or a fetched package dir) and
 // bundle path prefix. Imports escaping the base directory are refused.
-async function captureBundle(settings, seeds) {
+async function captureBundle(seeds) {
   const bundle = [];
   const seen = new Set();
   const queue = [...seeds];
@@ -242,7 +234,7 @@ async function captureBundle(settings, seeds) {
 }
 
 function captureExtensionBundle(settings, extensionPaths) {
-  return captureBundle(settings, extensionPaths.map((given) => ({
+  return captureBundle(extensionPaths.map((given) => ({
     given,
     absolute: resolveExtensionPath(settings, given),
     baseDir: settings.extensionsDir,
@@ -250,9 +242,17 @@ function captureExtensionBundle(settings, extensionPaths) {
   })));
 }
 
-// Capture every text file under each skill directory (SKILL.md plus any
-// bundled references/scripts) into the config snapshot, keyed by path
-// relative to the mapped skills directory.
+async function checkout(dir, repo, ref) {
+  if (ref && /^[a-f0-9]{40}$/i.test(ref)) {
+    await execFileAsync('git', ['init', dir]);
+    await execFileAsync('git', ['-C', dir, 'fetch', '--depth', '1', repo, ref], { timeout: 120000 });
+    await execFileAsync('git', ['-C', dir, 'checkout', '--detach', 'FETCH_HEAD']);
+    return;
+  }
+  const branch = ref ? ['--branch', ref] : [];
+  await execFileAsync('git', ['clone', '--depth', '1', ...branch, repo, dir], { timeout: 120000 });
+}
+
 async function gitRevision(dir, source) {
   const { stdout } = await execFileAsync('git', ['-C', dir, 'show', '-s', '--format=%H %cI', 'HEAD']);
   const [commit, date] = stdout.trim().split(' ');
@@ -267,43 +267,32 @@ export async function captureSkillBundle(settings, skillPaths, revisions = []) {
     for (const givenRaw of skillPaths ?? []) {
       const given = String(givenRaw);
       const url = parseSkillUrl(given);
+      let skillDir;
       if (url) {
         const dir = await mkdtemp(path.join(os.tmpdir(), 'bench-skill-'));
         tempDirs.push(dir);
         try {
-          if (/^[a-f0-9]{40}$/i.test(url.ref)) {
-            await execFileAsync('git', ['init', dir]);
-            await execFileAsync('git', ['-C', dir, 'fetch', '--depth', '1', url.repoUrl, url.ref], { timeout: 120000 });
-            await execFileAsync('git', ['-C', dir, 'checkout', '--detach', 'FETCH_HEAD']);
-          } else {
-            await execFileAsync('git', ['clone', '--depth', '1', '--branch', url.ref, url.repoUrl, dir], { timeout: 120000 });
-          }
+          await checkout(dir, url.repoUrl, url.ref);
           revisions.push({ ...await gitRevision(dir, url.repoUrl.slice(0, -4)), path: url.folderPath, ref: url.ref });
         } catch (err) {
           throw httpError(503, `could not fetch skill ${given}: ${String(err.stderr ?? err.message).trim().slice(0, 400)}`);
         }
-        const skillDir = path.join(dir, url.folderPath);
+        skillDir = path.join(dir, url.folderPath);
         try { await stat(path.join(skillDir, 'SKILL.md')); } catch {
           throw httpError(400, `skill URL folder has no SKILL.md: ${given}`);
         }
-        for (const rel of await walkFiles(skillDir)) {
-          const absolute = path.join(skillDir, rel);
-          const info = await stat(absolute);
-          if (info.size > 1024 * 1024) throw httpError(400, `skill file too large (max 1 MiB): ${given}/${rel}`);
-          seeds.push({ given: `${given}/${rel}`, absolute, baseDir: skillDir, prefix: `${url.folder}/` });
-        }
-        continue;
+      } else {
+        skillDir = resolveSkillPath(settings, given);
       }
-      const dir = resolveSkillPath(settings, given);
-      for (const rel of await walkFiles(dir)) {
-        const absolute = path.join(dir, rel);
+      for (const rel of await walkFiles(skillDir)) {
+        const absolute = path.join(skillDir, rel);
         const info = await stat(absolute);
         if (info.size > 1024 * 1024) throw httpError(400, `skill file too large (max 1 MiB): ${given}/${rel}`);
-        seeds.push({ given: `${given}/${rel}`, absolute, baseDir: settings.skillsDir, prefix: '' });
+        seeds.push({ given: `${given}/${rel}`, absolute, baseDir: url ? skillDir : settings.skillsDir, prefix: url ? `${url.folder}/` : '' });
       }
     }
     if (seeds.length === 0) return [];
-    return await captureBundle(settings, seeds);
+    return await captureBundle(seeds);
   } finally {
     for (const dir of tempDirs) {
       try { await rm(dir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
@@ -322,15 +311,7 @@ export async function captureGlobalInstructions(given) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bench-global-'));
   try {
     try {
-      if (url.ref && /^[a-f0-9]{40}$/i.test(url.ref)) {
-        await execFileAsync('git', ['init', dir]);
-        await execFileAsync('git', ['-C', dir, 'fetch', '--depth', '1', url.repoUrl, url.ref], { timeout: 120000 });
-        await execFileAsync('git', ['-C', dir, 'checkout', '--detach', 'FETCH_HEAD']);
-      } else if (url.ref) {
-        await execFileAsync('git', ['clone', '--depth', '1', '--branch', url.ref, url.repoUrl, dir], { timeout: 120000 });
-      } else {
-        await execFileAsync('git', ['clone', '--depth', '1', url.repoUrl, dir], { timeout: 120000 });
-      }
+      await checkout(dir, url.repoUrl, url.ref);
     } catch (err) {
       throw httpError(503, `could not fetch global instructions ${raw}: ${String(err.stderr ?? err.message).trim().slice(0, 400)}`);
     }
@@ -424,20 +405,26 @@ async function expandPackageEntries(packageDir, patterns) {
 // capture its extension files, and return the resolved version/commit to
 // record in the snapshot. A failed fetch refuses the start; stale cached
 // copies are never substituted silently.
-async function capturePackages(settings, packages, revisions) {
+async function capturePackages(packages, revisions) {
   const bundle = [];
   const resolved = [];
   for (const pkg of packages ?? []) {
     const source = validatePackageSource(pkg.source ?? pkg);
     const slug = packageSlug(source);
-    const dir = path.join(settings.extensionsDir, 'packages', slug);
-    await rm(dir, { recursive: true, force: true });
-    await mkdir(path.dirname(dir), { recursive: true });
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'bench-package-'));
     try {
-      await execFileAsync('git', ['clone', '--depth', '1', source, dir], { timeout: 120000 });
+      await checkout(dir, source);
+      await capturePackage(dir, source, slug);
     } catch (err) {
+      if (err instanceof HttpError) throw err;
       throw httpError(503, `could not fetch latest package ${source}: ${String(err.stderr ?? err.message).trim().slice(0, 400)}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
+  }
+  return { bundle, resolved };
+
+  async function capturePackage(dir, source, slug) {
     let commit;
     try {
       const revision = await gitRevision(dir, source);
@@ -461,13 +448,12 @@ async function capturePackages(settings, packages, revisions) {
     if (entries.length === 0) {
       throw httpError(400, `package ${source} exposes no extensions`);
     }
-    const part = await captureBundle(settings, entries.map((absolute) => ({
+    const part = await captureBundle(entries.map((absolute) => ({
       given: absolute, absolute, baseDir: dir, prefix: `packages/${slug}/`,
     })));
     bundle.push(...part);
     resolved.push({ source, slug, commit, version });
   }
-  return { bundle, resolved };
 }
 
 async function walkFiles(dir, base = dir) {
@@ -520,10 +506,11 @@ function countLoc(text) {
 // Solution size from the workspace files the run produced: source files
 // only, tests and staged .bench content excluded. Cheap local reads of
 // small files; no model cost.
-async function computeQualityStats(workspaceDir) {
+async function computeQualityStats(workspaceDir, custom) {
   const files = [];
   for (const rel of await walkFiles(workspaceDir)) {
     if (rel === '.bench' || rel.startsWith(`.bench${path.sep}`)) continue;
+    if (custom && (rel !== 'service.mjs' || !['code', 'refactor'].includes(custom.verification.kind))) continue;
     if (!SOURCE_EXTENSIONS.has(path.extname(rel).toLowerCase())) continue;
     if (isTestFile(rel)) continue;
     try {
@@ -535,15 +522,28 @@ async function computeQualityStats(workspaceDir) {
     } catch { /* file vanished during run */ }
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
-  return { solutionLoc: files.reduce((n, f) => n + f.loc, 0), files };
+  return { solutionLoc: custom && !files.length ? null : files.reduce((n, f) => n + f.loc, 0), files };
 }
 
 export async function createApp(overrides = {}) {
   const settings = resolveSettings(overrides);
   const corpus = new Corpus(settings.corpusDir, settings.manifestPath);
   await corpus.load();
+  // Keep the pinned LeetCode manifest and random sampler independent.
+  const library = new Corpus(settings.corpusDir, settings.manifestPath);
+  library.problems = new Map([...(corpus.available ? corpus.problems : []), ...catalog]);
+  const getProblem = id => library.get(id);
   const store = new Store(path.join(settings.dataDir, 'bench.sqlite'));
+  seed(store);
   store.recoverInterrupted();
+  const mac = process.platform === 'darwin';
+  async function refreshSleep() {
+    try { store.recordSleep(await powerHistory()); }
+    catch (err) { console.warn('Cannot check macOS sleep history', err.message); }
+  }
+  if (mac && store.db.prepare('SELECT 1 FROM executions WHERE started_at IS NOT NULL LIMIT 1').get()) {
+    await refreshSleep();
+  }
   const runner = new PiRunner({ bin: settings.piBin, prefixArgs: settings.piPrefixArgs });
   const activeAborts = new Map();
   const executionActivity = new Map();
@@ -601,14 +601,19 @@ export async function createApp(overrides = {}) {
       schemaVersion: 1,
       runner: 'host-pi-rpc',
       piVersion,
-      baseline: BASELINE,
-      limits: settings.limits,
+      baseline: { ...BASELINE, delivery: 'python-file-v1' },
+      limits: { ...settings.limits, stallTimeoutS: settings.stallTimeoutS, schedule: 'rotate-v1' },
       environment: { TZ: 'UTC', LANG: 'C.UTF-8' },
       networkPolicy: 'host-network',
     };
   }
 
-  function configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved = [], globalInstructions = null) {
+  async function capturePreset(preset, piVersion) {
+    const revisions = [];
+    const local = await captureExtensionBundle(settings, preset.extensionPaths);
+    const packages = await capturePackages(preset.packages, revisions);
+    const skills = await captureSkillBundle(settings, preset.skillPaths, revisions);
+    const globalInstructions = await captureGlobalInstructions(preset.globalInstructionsUrl);
     const contents = {
       provider: preset.provider,
       modelId: preset.modelId,
@@ -616,9 +621,9 @@ export async function createApp(overrides = {}) {
       noBuiltinTools: preset.noBuiltinTools,
       includeContextFiles: Boolean(preset.includeContextFiles),
       globalInstructions,
-      packagesResolved,
-      extensions: bundle.map((f) => ({ path: f.path, sha256: f.sha256, content: f.content })),
-      skills: skillBundle.map((f) => ({ path: f.path, sha256: f.sha256, content: f.content })),
+      packagesResolved: packages.resolved,
+      extensions: [...local, ...packages.bundle],
+      skills,
       ...sharedConditions(piVersion),
     };
     return {
@@ -626,34 +631,34 @@ export async function createApp(overrides = {}) {
       presetId: preset.id,
       name: preset.name,
       ...contents,
+      revisions,
       conditionManifest: canonicalStringify(contents),
     };
   }
 
-  // Plain Pi without extensions, tools, packages, skills or context files.
-  function isPlainPiSnapshot(config) {
-    return config?.noExtensions === true && !config.noBuiltinTools
-      && !(config.extensions?.length) && !(config.skills?.length)
-      && !(config.packagesResolved?.length) && !config.includeContextFiles
-      && !config.globalInstructions?.content;
-  }
-
-  // The plain-Pi reference is always first in a job: snapshots are stored
-  // with it moved to the front (stable for the rest), and the scheduler
-  // derives time limits from the plain-Pi snapshot wherever it sits.
+  // Stable reference for reporting. The execution order rotates independently.
   function orderReferenceFirst(configSnapshots) {
     const index = configSnapshots.findIndex(isPlainPiSnapshot);
     if (index <= 0) return configSnapshots;
     return [configSnapshots[index], ...configSnapshots.slice(0, index), ...configSnapshots.slice(index + 1)];
   }
 
-  function referenceSnapshotIdOf(configSnapshots) {
-    const found = (configSnapshots ?? []).find(isPlainPiSnapshot);
-    return found?.snapshotId ?? configSnapshots?.[0]?.snapshotId ?? null;
+  // Preserve the tightest budget when replaying mixed or older snapshots.
+  function commonLimits(configs) {
+    return {
+      timeLimitS: Math.min(...configs.map(c => c.limits?.timeLimitS ?? settings.timeLimitS)),
+      stallTimeoutS: Math.min(...configs.map(c => c.limits?.stallTimeoutS ?? settings.stallTimeoutS)),
+      schedule: 'rotate-v1',
+    };
   }
 
   function buildJobRecord({ taskSetId, taskSnapshot, configSnapshots: rawConfigSnapshots, iterations, replayedFromJobId = null, slots = null, slotsByConfig = null }) {
-    const configSnapshots = orderReferenceFirst(rawConfigSnapshots);
+    const shared = commonLimits(rawConfigSnapshots);
+    const configSnapshots = orderReferenceFirst(rawConfigSnapshots).map(config => {
+      const limits = { ...config.limits, ...shared };
+      const conditionManifest = canonicalStringify({ ...JSON.parse(config.conditionManifest), limits });
+      return { ...config, limits, conditionManifest };
+    });
     // Custom runs (equalization) plan only the given (task, iteration)
     // slots; the task snapshot itself always stays complete. slotsByConfig
     // limits slots per configuration snapshot id (multi-config runs).
@@ -681,7 +686,7 @@ export async function createApp(overrides = {}) {
     return {
       job: {
         id: jobId, taskSetId, taskSetSnapshot: taskSnapshot, configSnapshots,
-        conditionManifest: canonicalStringify({ configurations: configSnapshots.map((c) => c.conditionManifest) }),
+        conditionManifest: canonicalStringify({ configurations: configSnapshots.map((c) => c.conditionManifest), ...shared }),
         iterations, plannedCount: executions.length, replayedFromJobId, createdAt: nowIso(),
       },
       executions,
@@ -689,8 +694,8 @@ export async function createApp(overrides = {}) {
   }
 
   async function prepareFreshJob({ taskSetId, presetIds, iterations, provider, modelId }) {
-    if (!corpus.available) throw httpError(503, `corpus unavailable: ${corpus.error}`);
     const taskSet = store.getTaskSet(taskSetId);
+    if (!corpus.available && taskSet?.problemIds.some(id => !catalog.has(id))) throw httpError(503, `corpus unavailable: ${corpus.error}`);
     if (!taskSet) throw httpError(404, `unknown task set: ${taskSetId}`);
     if (!Array.isArray(presetIds) || presetIds.length === 0) throw httpError(400, 'presetIds must be a nonempty array');
     if (!Number.isInteger(iterations) || iterations < 1) throw httpError(400, 'iterations must be a positive integer');
@@ -715,12 +720,13 @@ export async function createApp(overrides = {}) {
 
     const items = [];
     for (const [index, problemId] of taskSet.problemIds.entries()) {
-      const problem = corpus.get(problemId);
+      const problem = getProblem(problemId);
       if (!problem) throw httpError(400, `problem unavailable in corpus: ${problemId}`);
       const text = formatTaskText(problem);
       items.push({
         ordinal: index + 1, problemId: problem.problem_id, frontendId: problem.frontend_id,
         slug: problem.problem_slug, title: problem.title, text, sha256: sha256(text),
+        ...(catalog.has(problemId) ? { suite: revision, definitionHash: identity(problem), category: problem.category, followUps: problem.turns } : {}),
       });
     }
     const taskSnapshot = {
@@ -730,24 +736,25 @@ export async function createApp(overrides = {}) {
 
     const configSnapshots = [];
     for (const preset of presets) {
-      const pathBundle = await captureExtensionBundle(settings, preset.extensionPaths);
-      const revisions = [];
-      const { bundle: packageBundle, resolved: packagesResolved } = await capturePackages(settings, preset.packages ?? [], revisions);
-      const bundle = [...pathBundle, ...packageBundle];
-      const skillBundle = await captureSkillBundle(settings, preset.skillPaths ?? [], revisions);
-      const globalInstructions = await captureGlobalInstructions(preset.globalInstructionsUrl);
-      const snapshot = configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved, globalInstructions);
-      configSnapshots.push({ ...snapshot, revisions });
-      store.recordPresetUsed(preset.id, bundle.map((f) => ({ path: f.path, sha256: f.sha256 })).filter(
+      const snapshot = await capturePreset(preset, piVersion);
+      configSnapshots.push(snapshot);
+      store.recordPresetUsed(preset.id, snapshot.extensions.map((f) => ({ path: f.path, sha256: f.sha256 })).filter(
         (f) => preset.extensionPaths.some((p) => path.basename(p) === path.basename(f.path))));
     }
     return buildJobRecord({ taskSetId: taskSet.id, taskSnapshot, configSnapshots, iterations });
   }
 
-  async function runExecution(job, execution, config, item, timeoutMsOverride = null) {
+  async function runExecution(job, execution, config, item, budget) {
     const workspaceDir = path.join(settings.dataDir, 'workspaces', execution.id);
     await rm(workspaceDir, { recursive: true, force: true });
     await mkdir(workspaceDir, { recursive: true });
+    const custom = catalog.get(item.problemId);
+    if (item.suite && (!custom || identity(custom) !== item.definitionHash ||
+        formatTaskText(custom) !== item.text || JSON.stringify(item.followUps) !== JSON.stringify(custom.turns))) {
+      store.finishExecution(execution.id, { status: 'failed', error: 'Task definition changed. Create a new job.' });
+      return;
+    }
+    if (custom) await stage(custom, workspaceDir);
     const stagedPaths = [];
     for (const file of config.extensions ?? []) {
       const target = path.join(workspaceDir, '.bench', 'extensions', file.path);
@@ -763,10 +770,15 @@ export async function createApp(overrides = {}) {
     const stagedSkillPaths = [...new Set((config.skills ?? []).map((f) => f.path.split('/')[0]))]
       .map((root) => path.join(workspaceDir, '.bench', 'skills', root));
     let globalInstructionsPath = null;
-    if (config.globalInstructions?.content) {
+    const instructions = [config.globalInstructions?.content].filter(Boolean);
+    if (!custom && config.baseline?.delivery === 'python-file-v1') {
+      const entry = stubEntry(corpus.get(item.problemId));
+      if (entry) instructions.push(`Save your Python 3 solution in solution.py in the working directory. Include all imports. Implement class ${entry.className} with method ${entry.method}(self, ${entry.params.join(', ')}). Return the result. A chat response alone is not a submission.`);
+    }
+    if (instructions.length) {
       globalInstructionsPath = path.join(workspaceDir, '.bench', 'global-instructions.md');
       await mkdir(path.dirname(globalInstructionsPath), { recursive: true });
-      await writeFile(globalInstructionsPath, config.globalInstructions.content, 'utf8');
+      await writeFile(globalInstructionsPath, instructions.join('\n\n'), 'utf8');
     }
     const controller = new AbortController();
     activeAborts.set(execution.id, controller);
@@ -780,8 +792,12 @@ export async function createApp(overrides = {}) {
         skillPaths: stagedSkillPaths,
         cwd: workspaceDir,
         taskText: item.text,
-        timeoutMs: timeoutMsOverride ?? (config.limits?.timeLimitS ?? settings.timeLimitS) * 1000,
-        stallTimeoutMs: settings.stallTimeoutS * 1000,
+        followUps: item.followUps,
+        beforePrompt: custom?.turns.length ? async i => {
+          const prompt = i ? item.followUps[i-1] : item.text;
+          await writeFile(path.join(workspaceDir, 'batch-' + (i+1) + '.json'), prompt.trim().split('\n').at(-1), { flag: 'wx' });
+        } : undefined,
+        ...budget,
         onActivity: () => executionActivity.set(execution.id, Date.now()),
         signal: controller.signal,
       });
@@ -794,7 +810,9 @@ export async function createApp(overrides = {}) {
       executionActivity.delete(execution.id);
     }
     const durationMs = Math.round(performance.now() - startedMono);
-    const inputProof = result.userText !== null && result.userText !== undefined ? result.userText === item.text : null;
+    const inputProof = custom
+      ? JSON.stringify(result.userTexts) === JSON.stringify([item.text, ...custom.turns])
+      : result.userText !== null && result.userText !== undefined ? result.userText === item.text : null;
 
     let status;
     let reason = null;
@@ -804,7 +822,7 @@ export async function createApp(overrides = {}) {
       if (result.stalled) {
         reason = 'stall';
         store.addEvent('execution', execution.id, 'stall_timeout', {
-          stallTimeoutMs: settings.stallTimeoutS * 1000, idleMs: result.stallIdleMs ?? null,
+          stallTimeoutMs: budget.stallTimeoutMs, idleMs: result.stallIdleMs ?? null,
         });
       }
     } else if (result.abortRequested) {
@@ -839,20 +857,23 @@ export async function createApp(overrides = {}) {
       status = 'failed';
       error = `skill not loaded: ${missingSkills.join(', ')}`;
     }
-    // Quality gate: run the produced solution against the problem's
-    // examples. A solution that answers wrongly fails here (and gets
-    // the automatic retry pass); unverifiable cases stay eligible.
+    // Built-in projects require positive verification. Legacy LeetCode
+    // problems retain their separate unverifiable outcome.
     let verification = { status: 'unverifiable', passed: 0, total: 0, detail: 'no problem record' };
     try {
       const problem = corpus.get(item.problemId);
-      if (problem) verification = await verifySolution({ workspaceDir, problem });
-    } catch { /* verification is best-effort */ }
-    if (status === 'succeeded' && verification.status === 'failed') {
+      if (custom) verification = await verifyTask(custom, workspaceDir);
+      else if (problem) verification = await verifySolution({ workspaceDir, problem, requireFile: config.baseline?.delivery === 'python-file-v1' });
+    } catch { verification = { status: 'unverifiable', passed: 0, total: 0, detail: 'verification error' }; }
+    if (status === 'succeeded' && custom && (!inputProof || verification.status !== 'passed')) {
       status = 'failed';
-      error = `verification failed: ${verification.passed} of ${verification.total} examples passed`;
+      error = !inputProof ? 'Incomplete task prompt sequence' : verification.detail;
+    } else if (status === 'succeeded' && verification.status === 'failed') {
+      status = 'failed';
+      error = verification.detail === 'no solution file found' ? 'Missing solution.py' : `verification failed: ${verification.passed} of ${verification.total} examples passed`;
     }
     const qualityStats = {
-      ...(await computeQualityStats(workspaceDir)),
+      ...(await computeQualityStats(workspaceDir, custom)),
       skillRootsExpected, skillRootsLoaded, verification,
     };
     store.finishExecution(execution.id, {
@@ -916,61 +937,34 @@ export async function createApp(overrides = {}) {
     const itemsByOrdinal = new Map(job.taskSetSnapshot.items.map((i) => [i.ordinal, i]));
     const configById = new Map(job.configSnapshots.map((c) => [c.snapshotId, c]));
     const configIndex = new Map(job.configSnapshots.map((c, i) => [c.snapshotId, i]));
-    const batches = new Map();
-    for (const e of store.plannedExecutions(jobId)) {
-      const key = `${e.taskOrdinal}|${e.configSnapshotId}`;
-      if (!batches.has(key)) batches.set(key, { ordinal: e.taskOrdinal, configSnapshotId: e.configSnapshotId, executions: [] });
-      batches.get(key).executions.push(e);
-    }
-    // The plain-Pi snapshot is the reference (stored first; see
-    // orderReferenceFirst). Its batches run first per task so its median
-    // is known when the other configurations on that task are limited.
-    const referenceSnapshotId = referenceSnapshotIdOf(job.configSnapshots);
-    if (referenceSnapshotId) configIndex.set(referenceSnapshotId, -1);
-    const ordered = [...batches.values()].sort((a, b) =>
-      a.ordinal - b.ordinal || (configIndex.get(a.configSnapshotId) ?? 0) - (configIndex.get(b.configSnapshotId) ?? 0));
-    const referenceTimes = new Map();
-    const recordReferenceTime = (execution) => {
-      if (!referenceSnapshotId || execution.configSnapshotId !== referenceSnapshotId) return;
-      if (execution.status !== 'succeeded' || typeof execution.durationMs !== 'number') return;
-      const times = referenceTimes.get(execution.taskOrdinal) ?? [];
-      times.push(execution.durationMs);
-      referenceTimes.set(execution.taskOrdinal, times);
-    };
-    for (const past of store.slotLatest(jobId)) recordReferenceTime(past);
-    for (const batch of ordered) {
+    const { timeLimitS, stallTimeoutS } = commonLimits(job.configSnapshots);
+    const budget = { timeoutMs: timeLimitS * 1000, stallTimeoutMs: stallTimeoutS * 1000 };
+    // Rotate a full round, then filter to the slots still planned. Retrying
+    // or resuming an incomplete job cannot reorder the remaining slots.
+    const n = configIndex.size;
+    const position = e => (configIndex.get(e.configSnapshotId) - (e.taskOrdinal + e.iteration - 2) % n + n) % n;
+    const ordered = store.plannedExecutions(jobId).sort((a, b) =>
+      a.taskOrdinal - b.taskOrdinal || a.iteration - b.iteration || position(a) - position(b));
+    for (const execution of ordered) {
       const fresh = store.getJob(jobId);
-      // Another process may have finalized this job (restart recovery in
-      // a second instance). Stop claiming batches; runJob must not
-      // overwrite that terminal state or cancel its planned executions.
-      if (TERMINAL_JOB_STATUSES.has(fresh.status)) return true;
-      if (fresh.cancelRequested) return true;
-      store.addEvent('job', jobId, 'batch_claimed', {
-        taskOrdinal: batch.ordinal, configSnapshotId: batch.configSnapshotId, attempt: batch.executions[0].attempt ?? 1,
-      });
-      const config = configById.get(batch.configSnapshotId);
-      const isReference = batch.configSnapshotId === referenceSnapshotId;
-      const capMs = (config.limits?.timeLimitS ?? settings.timeLimitS) * 1000;
-      let timeoutMs = capMs;
-      let referenceMedianMs = null;
-      if (!isReference && referenceSnapshotId) {
-        const times = referenceTimes.get(batch.ordinal) ?? [];
-        if (times.length) {
-          referenceMedianMs = median(times);
-          timeoutMs = referenceTimeoutMs(referenceMedianMs, capMs, settings.referenceTimeoutFactor, settings.referenceTimeoutMinS * 1000);
-        }
-      }
-      for (const execution of [...batch.executions].sort((a, b) => a.iteration - b.iteration)) {
-        if (store.getJob(jobId)?.cancelRequested) break;
-        if (!isReference && referenceMedianMs !== null) {
-          store.addEvent('execution', execution.id, 'timeout_applied', {
-            timeoutMs, referenceMedianMs, factor: settings.referenceTimeoutFactor,
-          });
-        }
-        const outcome = await runExecution(fresh, execution, config, itemsByOrdinal.get(execution.taskOrdinal), timeoutMs);
-        if (isReference && outcome) {
-          recordReferenceTime({ ...execution, status: outcome.status, durationMs: outcome.durationMs });
-        }
+      if (TERMINAL_JOB_STATUSES.has(fresh.status) || fresh.cancelRequested) return true;
+      const { taskOrdinal, configSnapshotId, iteration, attempt } = execution;
+      store.addEvent('job', jobId, 'batch_claimed', { taskOrdinal, configSnapshotId, iteration, attempt });
+      store.addEvent('execution', execution.id, 'timeout_applied', budget);
+      let last = Date.now(), delayed = false;
+      const tick = () => {
+        const now = Date.now();
+        delayed ||= now - last > 2000;
+        last = now;
+      };
+      const timer = mac && setInterval(tick, 500);
+      try {
+        await runExecution(fresh, execution, configById.get(configSnapshotId), itemsByOrdinal.get(taskOrdinal), budget);
+      } finally {
+        if (timer) clearInterval(timer);
+        tick();
+        // A delayed tick only triggers lookup. Only pmset can exclude a run.
+        if (mac && delayed) await refreshSleep();
       }
     }
     return store.getJob(jobId)?.cancelRequested ?? false;
@@ -979,7 +973,9 @@ export async function createApp(overrides = {}) {
   async function runJob(jobId) {
     let job = store.getJob(jobId);
     if (!job) return;
-    const isManualRetry = manualRetryJobs.delete(jobId);
+    const isManualRetry = manualRetryJobs.delete(jobId) || store.db.prepare(
+      "SELECT json_extract(payload,'$.trigger') AS source FROM events WHERE entity_type='job' AND entity_id=? AND type='retry_scheduled' ORDER BY id DESC LIMIT 1"
+    ).get(jobId)?.source === 'equalize_sleep';
     store.updateJobStatus(jobId, 'running', { startedAt: job.startedAt ?? nowIso() });
     job = store.getJob(jobId);
 
@@ -1010,11 +1006,16 @@ export async function createApp(overrides = {}) {
   async function wake() {
     if (scheduling) return;
     scheduling = true;
+    let release;
     try {
       for (;;) {
         const next = store.nextWaitingJob();
         if (!next) break;
         try {
+          if (mac) release ??= keepAwake(message => {
+            console.warn('Idle sleep protection unavailable', message);
+            store.addEvent('job', next.id, 'power_warning', { message });
+          });
           await runJob(next.id);
         } catch (err) {
           // A job-level failure must not stop the scheduler loop.
@@ -1026,6 +1027,7 @@ export async function createApp(overrides = {}) {
         }
       }
     } finally {
+      release?.();
       scheduling = false;
     }
   }
@@ -1150,39 +1152,50 @@ export async function createApp(overrides = {}) {
   app.get('/api/corpus/status', (req, res) => res.json(corpus.status()));
   app.get('/api/corpus/facets', (req, res) => {
     if (!corpus.available) return res.status(503).json({ error: corpus.error });
-    res.json(corpus.facets());
+    res.json(library.facets());
   });
   app.get('/api/corpus/problems', wrap(async (req, res) => {
     if (!corpus.available) return res.status(503).json({ error: corpus.error });
     const limit = parseLimit(req);
     const offset = Number(req.query.offset ?? 0);
     if (!Number.isInteger(offset) || offset < 0) throw httpError(400, 'offset must be a nonnegative integer');
-    res.json(corpus.search({
+    res.json(library.search({
       q: String(req.query.q ?? ''), difficulty: String(req.query.difficulty ?? ''),
       topic: String(req.query.topic ?? ''), limit, offset,
     }));
   }));
   app.get('/api/corpus/problems/:problemId', (req, res) => {
-    if (!corpus.available) return res.status(503).json({ error: corpus.error });
-    const problem = corpus.get(req.params.problemId);
+    if (!corpus.available && !catalog.has(req.params.problemId)) return res.status(503).json({ error: corpus.error });
+    const problem = getProblem(req.params.problemId);
     if (!problem) return res.status(404).json({ error: `unknown problem: ${req.params.problemId}` });
     res.json({
       problemId: problem.problem_id, frontendId: problem.frontend_id, slug: problem.problem_slug,
       title: problem.title, difficulty: problem.difficulty, topics: problem.topics ?? [],
       text: formatTaskText(problem),
+      ...(catalog.has(req.params.problemId) ? { category: problem.category, followUps: problem.turns, workspace: problem.workspace } : {}),
     });
   });
 
   function validateProblemIds(problemIds) {
     if (!Array.isArray(problemIds)) throw httpError(400, 'problemIds must be an array');
     if (new Set(problemIds).size !== problemIds.length) throw httpError(400, 'duplicate problem in task set');
-    if (!corpus.available) throw httpError(503, `corpus unavailable: ${corpus.error}`);
+    if (!corpus.available && problemIds.some(id => !catalog.has(id))) throw httpError(503, `corpus unavailable: ${corpus.error}`);
     for (const problemId of problemIds) {
-      if (!corpus.get(problemId)) throw httpError(400, `unknown problem: ${problemId}`);
+      if (!getProblem(problemId)) throw httpError(400, `unknown problem: ${problemId}`);
     }
   }
 
-  app.get('/api/task-sets', (req, res) => res.json({ items: store.listTaskSets() }));
+  app.get('/api/task-sets', (req, res) => {
+    const items = store.listTaskSets().map(set => {
+      if (!set.problemIds.length || !set.problemIds.every(id => catalog.has(id))) return set;
+      const tasks = set.problemIds.map(id => catalog.get(id));
+      return { ...set, development: {
+        levels: difficulties.map(level => tasks.filter(task => task.difficulty === level).length),
+        multiTurn: tasks.filter(task => task.turns.length).length,
+      } };
+    });
+    res.json({ items });
+  });
   app.post('/api/task-sets', wrap(async (req, res) => {
     requireFields(req.body, ['name']);
     validateProblemIds(req.body.problemIds ?? []);
@@ -1196,13 +1209,16 @@ export async function createApp(overrides = {}) {
     if (!corpus.available) return res.status(503).json({ error: corpus.error });
     const count = Number(req.body.count);
     if (!Number.isInteger(count) || count < 1) throw httpError(400, 'count must be a positive integer');
-    const { perTopic = false } = req.body;
+    const { perTopic = false, balanced = false } = req.body;
     const difficulty = String(req.body.difficulty ?? '');
     const topic = String(req.body.topic ?? '');
     if (typeof perTopic !== 'boolean') throw httpError(400, 'perTopic must be a boolean');
+    if (typeof balanced !== 'boolean') throw httpError(400, 'balanced must be a boolean');
+    if (balanced && difficulty) throw httpError(400, 'balanced sampling requires difficulty: All');
     if (perTopic && topic) throw httpError(400, 'perTopic requires all topics');
     if (perTopic && difficulty && !difficulties.includes(difficulty)) throw httpError(400, 'unknown difficulty');
-    const shuffled = corpus.search({ difficulty, topic, limit: corpus.problemCount }).items;
+    const pool = topic && [...catalog.values()].some(task => task.topics.includes(topic)) ? library : corpus;
+    const shuffled = pool.search({ difficulty, topic, limit: pool.problems.size }).items;
     for (let i = shuffled.length - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
       [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
@@ -1216,6 +1232,10 @@ export async function createApp(overrides = {}) {
       const titles = Object.fromEntries(draft.problemIds.map(id => [id, corpus.get(id).title]));
       return res.json({ ...draft, titles });
     }
+    if (balanced) {
+      const draft = sampleBalanced(shuffled, difficulties, count);
+      return res.json({ ...draft, matched: shuffled.length, requested: count, satisfied: shuffled.length >= count });
+    }
     const picked = shuffled.slice(0, count).map(p => p.problemId);
     res.json({ problemIds: picked, matched: shuffled.length, requested: count, satisfied: shuffled.length >= count });
   }));
@@ -1224,7 +1244,10 @@ export async function createApp(overrides = {}) {
     if (!set) return res.status(404).json({ error: `unknown task set: ${req.params.id}` });
     res.json({
       ...set,
-      problems: set.problemIds.map((problemId) => ({ problemId, title: corpus.get(problemId)?.title ?? null })),
+      problems: set.problemIds.map(problemId => {
+        const task = getProblem(problemId);
+        return { problemId, title: task?.title ?? null, difficulty: task?.difficulty, category: task?.category };
+      }),
     });
   });
   app.patch('/api/task-sets/:id', wrap(async (req, res) => {
@@ -1454,27 +1477,57 @@ export async function createApp(overrides = {}) {
     const taskSetId = String(req.query.taskSetId ?? '');
     const groupId = String(req.query.groupId ?? '');
     const iterations = Number.parseInt(String(req.query.iterations ?? ''), 10);
+    // Coverage is per model: measurements under another model do not
+    // count toward this run's basis, so optionally filter to one model.
+    const modelProvider = String(req.query.provider ?? '');
+    const modelId = String(req.query.modelId ?? '');
     const group = groupId ? store.getGroup(groupId) : null;
     if (!taskSetId || !group) return res.json({ items: [] });
     const presets = (group.members ?? [])
       .map((m) => store.getPreset(m.id))
-      .filter((p) => p && p.name !== 'Plain Pi (reference)');
-    const jobs = partitionArchivedJobs(store.jobsForResults()).visible
+      .filter((p) => p);
+    let jobs = partitionArchivedJobs(store.jobsForResults()).visible
       .filter((j) => TERMINAL_JOB_STATUSES.has(j.status) && j.taskSetSnapshot?.taskSetId === taskSetId);
+    if (modelProvider || modelId) {
+      jobs = jobs.map((j) => ({
+        ...j,
+        configSnapshots: (j.configSnapshots ?? []).filter((c) =>
+          (!modelProvider || c.provider === modelProvider) && (!modelId || c.modelId === modelId)),
+      }));
+    }
     const coverage = presetCoverage(jobs, taskSetId, Number.isSafeInteger(iterations) && iterations > 0 ? iterations : 0);
     const items = [];
     for (const preset of presets) {
       const cov = coverage.get(preset.id);
       const unchanged = cov?.latestSnapshot ? await presetVersionUnchanged(preset, cov.latestSnapshot) : false;
+      // Coverage counts measurements of the preset's current content. When
+      // a skill/package source has moved since the latest snapshot, that
+      // content has no measurements yet: report 0%, not the old version's.
+      let upstreamNewer = false;
+      if (cov?.latestSnapshot) {
+        const current = await currentSourceCommits(preset);
+        if (current.size) {
+          const snap = cov.latestSnapshot;
+          const measured = [
+            ...(snap.revisions ?? []).filter((r) => r.commit).map((r) => ({ source: r.source, commit: String(r.commit) })),
+            ...(snap.packagesResolved ?? []).filter((p) => p.commit).map((p) => ({ source: p.source, commit: String(p.commit) })),
+            ...(snap.globalInstructions?.commit ? [{ source: snap.globalInstructions.source, commit: String(snap.globalInstructions.commit) }] : []),
+          ];
+          upstreamNewer = newerSources(current, measured).length > 0;
+        }
+      }
       items.push({
         presetId: preset.id, name: preset.name,
-        coverage: cov?.coverage ?? 0, coveredSlots: cov?.coveredSlots ?? 0, totalSlots: cov?.totalSlots ?? 0,
-        unchanged, latestJobCreatedAt: cov?.latestJobCreatedAt ?? null, recommendExclude: false,
+        coverage: upstreamNewer ? 0 : cov?.coverage ?? 0,
+        coveredSlots: upstreamNewer ? 0 : cov?.coveredSlots ?? 0,
+        totalSlots: cov?.totalSlots ?? 0,
+        unchanged, upstreamNewer, latestJobCreatedAt: cov?.latestJobCreatedAt ?? null, recommendExclude: false,
       });
     }
     const maxCoverage = Math.max(0, ...items.map((i) => i.coverage));
     for (const item of items) {
-      item.recommendExclude = item.unchanged && item.coverage >= 0.8 && item.coverage >= maxCoverage - 0.1;
+      item.recommendExclude = item.name !== 'Plain Pi (reference)'
+        && item.unchanged && item.coverage >= 0.8 && item.coverage >= maxCoverage - 0.1;
     }
     res.json({ items });
   }));
@@ -1531,21 +1584,17 @@ export async function createApp(overrides = {}) {
     // Skill versions are numbered globally (first appearance over finished
     // visible jobs, plus this job when it is not finished yet), matching
     // the execution page — never within this job alone.
-    const finishedVisible = partitionArchivedJobs(store.jobsForResults()).visible
-      .filter((j) => TERMINAL_JOB_STATUSES.has(j.status));
-    const orderPool = finishedVisible.some((j) => j.id === job.id) ? finishedVisible : [...finishedVisible, job];
-    const result = compareJob(job, skillVersionOrder(orderPool));
+    const allVisible = partitionArchivedJobs(store.jobsForResults()).visible;
+    const orderPool = allVisible.some((j) => j.id === job.id)
+      ? allVisible.map((j) => (j.id === job.id ? job : j)) : [...allVisible, job];
+    const result = compareJob(job, skillVersionOrder(orderPool), instructionVersionOrder(orderPool));
     if (!TERMINAL_JOB_STATUSES.has(job.status)) {
       // Preview only: where this run is headed in the group's final
       // side-by-side comparison, with dashed provisional rows.
       const groups = store.listGroups(true);
-      const presetId = job.configSnapshots?.[0]?.presetId;
-      const group = groups.find((g) => g.members.some((m) => m.id === presetId));
-      if (group) {
-        const pool = store.jobsForResults();
-        const withJob = pool.some((j) => j.id === job.id) ? pool.map((j) => (j.id === job.id ? job : j)) : [...pool, job];
-        result.projection = projectedComparison(withJob, groups, group.id, job.id);
-      }
+      const group = groups.find(g => job.configSnapshots.length && job.configSnapshots.every(
+        c => g.members.some(m => m.id === c.presetId)));
+      result.projection = projectedComparison(orderPool, groups, group?.id ?? null, job.id);
     }
     res.json(result);
   });
@@ -1654,10 +1703,11 @@ export async function createApp(overrides = {}) {
     // can show at a glance which skill versions are being measured.
     const groupByPreset = new Map(store.listGroups(true)
       .flatMap(g => (g.members ?? []).map(m => [m.id, g])));
-    const finishedVisible = partitionArchivedJobs(store.jobsForResults()).visible
-      .filter(j => TERMINAL_JOB_STATUSES.has(j.status));
-    const orderPool = finishedVisible.some(j => j.id === job.id) ? finishedVisible : [...finishedVisible, job];
+    const allVisible = partitionArchivedJobs(store.jobsForResults()).visible;
+    const orderPool = allVisible.some((j) => j.id === job.id)
+      ? allVisible.map((j) => (j.id === job.id ? job : j)) : [...allVisible, job];
     const versionOrder = skillVersionOrder(orderPool);
+    const instructionOrder = instructionVersionOrder(orderPool);
     res.json({
       job: jobSummary(job),
       taskSetSnapshot: job.taskSetSnapshot,
@@ -1668,6 +1718,8 @@ export async function createApp(overrides = {}) {
           groupId: group?.id ?? null,
           groupName: group?.name ?? null,
           skillVersions: versionedSkillVersions(c, versionOrder),
+          globalInstructionsVersion: c.globalInstructions?.sha256
+            ? instructionOrder.get(c.globalInstructions.sha256) ?? null : null,
         };
       }),
       executions: items.map((e) => ({
@@ -1714,7 +1766,7 @@ export async function createApp(overrides = {}) {
 
   // Shared by Continue and Retry failed: planned slots are reused as-is,
   // attempted slots get a new attempt row, then the job runs again.
-  function resumeJobSlots(job, slots) {
+  function resumeJobSlots(job, slots, trigger = 'manual') {
     const plannedExisting = slots.filter((e) => e.status === 'planned');
     const toCreate = slots.filter((e) => e.status !== 'planned');
     const rows = toCreate.map((e) => {
@@ -1727,7 +1779,7 @@ export async function createApp(overrides = {}) {
         attempt, inputSha256: e.inputSha256,
       };
     });
-    if (rows.length > 0) store.addRetryAttempts(job.id, rows, 'manual');
+    if (rows.length > 0) store.addRetryAttempts(job.id, rows, trigger);
     else store.addEvent('job', job.id, 'retry_scheduled', { trigger: 'manual', count: 0, existingPlanned: plannedExisting.length });
     store.updateJobStatus(job.id, 'waiting', { cancelRequested: false, needsReconfirm: false, finalized: false, endedAt: null });
     manualRetryJobs.add(job.id);
@@ -1770,6 +1822,22 @@ export async function createApp(overrides = {}) {
     store.updateJobStatus(job.id, status, { finalized: true, needsReconfirm: false, endedAt: job.endedAt ?? nowIso() });
     store.addEvent('job', job.id, 'job_terminal', { status, finalized: true, successful: succeeded, planned: job.plannedCount });
     res.json(jobSummary(store.getJob(job.id)));
+  }));
+
+  app.post('/api/jobs/:id/equalize-sleep', wrap(async (req, res) => {
+    const job = getJobOr404(req.params.id);
+    const ids = req.body?.executionIds;
+    if (!Array.isArray(ids) || !ids.length) throw httpError(400, 'Select affected executions');
+    const selected = new Set(ids);
+    const latest = store.slotLatest(job.id);
+    if (ACTIVE_JOB_STATUSES.includes(job.status) || job.finalized || job.archivedAt ||
+        latest.some(e => e.status === 'planned' || e.status === 'running')) {
+      throw httpError(409, 'Job is unavailable for targeted retries');
+    }
+    const slots = latest.filter(e => selected.has(e.id) && e.environmentExclusion?.reason === 'system_sleep');
+    if (slots.length !== ids.length) throw httpError(409, 'Affected executions changed. Refresh the report.');
+    const retriedCount = resumeJobSlots(job, slots, 'equalize_sleep');
+    res.json({ id: job.id, retriedCount });
   }));
 
   app.post('/api/jobs/:id/retry-failed', wrap(async (req, res) => {
@@ -1842,10 +1910,12 @@ export async function createApp(overrides = {}) {
     const job = store.getJob(execution.jobId);
     const item = job?.taskSetSnapshot.items.find((i) => i.ordinal === execution.taskOrdinal) ?? null;
     const config = job?.configSnapshots.find((c) => c.snapshotId === execution.configSnapshotId) ?? null;
-    const finishedVisible = partitionArchivedJobs(store.jobsForResults()).visible
-      .filter((j) => TERMINAL_JOB_STATUSES.has(j.status));
-    const orderPool = job && !finishedVisible.some((j) => j.id === job.id) ? [...finishedVisible, job] : finishedVisible;
+    const allVisible = partitionArchivedJobs(store.jobsForResults()).visible;
+    const orderPool = job
+      ? (allVisible.some((j) => j.id === job.id) ? allVisible.map((j) => (j.id === job.id ? job : j)) : [...allVisible, job])
+      : allVisible;
     const versionOrder = skillVersionOrder(orderPool);
+    const instructionOrder = instructionVersionOrder(orderPool);
     const normalizedOut = job
       ? jobNormalization({ ...job, executions: store.slotLatest(job.id) }).droppedExecutionIds.includes(execution.id)
       : false;
@@ -1864,8 +1934,13 @@ export async function createApp(overrides = {}) {
       workspacePath: execution.workspacePath ?? null,
       lastActivityAt: lastActivityIso(execution.id),
       normalizedOut,
-      task: item ? { problemId: item.problemId, frontendId: item.frontendId, slug: item.slug, title: item.title, text: item.text, sha256: item.sha256 } : null,
-      configuration: config,
+      task: item,
+      configuration: config ? {
+        ...config,
+        skillVersions: versionedSkillVersions(config, versionOrder),
+        globalInstructionsVersion: config.globalInstructions?.sha256
+          ? instructionOrder.get(config.globalInstructions.sha256) ?? null : null,
+      } : null,
       skillVersions: config ? versionedSkillVersions(config, versionOrder) : [],
       conditionManifest: config?.conditionManifest ?? null,
       artifacts: store.listArtifacts(execution.id),
@@ -1902,10 +1977,14 @@ export async function createApp(overrides = {}) {
     res.json({ items });
   }));
 
+  const plannedLimits = c => ({ ...c.limits, ...commonLimits([c]) });
+  const planScope = c => comparisonScope({ ...c, limits: plannedLimits(c) });
+  const jobsForPlanning = () => planningJobs(store.jobsForResults(), plannedLimits);
+
   app.get('/api/results/dashboard', wrap(async (req, res) => {
     const key = req.query.groupId ? String(req.query.groupId) : null;
     const items = dashboardResults(store.jobsForResults(), store.listGroups(true), key,
-      (problemId) => corpus.get(problemId)?.difficulty ?? null);
+      (problemId) => getProblem(problemId)?.difficulty ?? null, planScope);
     if (key && !items.length) throw httpError(404, 'Unknown result group');
     res.json({ items });
   }));
@@ -1934,20 +2013,14 @@ export async function createApp(overrides = {}) {
     let piVersion;
     try { piVersion = await runner.version(); }
     catch (err) { throw httpError(503, `Pi runtime unavailable: ${err.message}`); }
-    const pathBundle = await captureExtensionBundle(settings, preset.extensionPaths);
-    const revisions = [];
-    const { bundle: packageBundle, resolved: packagesResolved } = await capturePackages(settings, preset.packages ?? [], revisions);
-    const bundle = [...pathBundle, ...packageBundle];
-    const skillBundle = await captureSkillBundle(settings, preset.skillPaths ?? [], revisions);
-    const globalInstructions = await captureGlobalInstructions(preset.globalInstructionsUrl);
-    const snapshot = configSnapshotFromPreset(preset, bundle, skillBundle, piVersion, packagesResolved, globalInstructions);
-    return { ...snapshot, revisions };
+    return capturePreset(preset, piVersion);
   }
 
-  async function createEqualizeJob({ groupId, presetId, versionId, setKey, missing }) {
-    const source = versionSource(store.jobsForResults(), store.listGroups(true), groupId, presetId, versionId, setKey);
+  async function createEqualizeJob({ groupId, presetId, versionId, setKey, missing, scope = null }) {
+    const source = versionSource(scope ? jobsForPlanning() : store.jobsForResults(), store.listGroups(true), groupId, presetId, versionId, setKey, scope);
     if (!source) throw httpError(404, 'version snapshot not found');
     const snapshot = source.snapshot ?? await freezeCurrentPreset(presetId);
+    if (scope && comparisonScope(snapshot) !== scope) throw httpError(409, 'Model or environment changed. Run the current setup with Plain Pi first.');
     await validateModelsAvailable([snapshot]);
     const { job, executions } = buildJobRecord({
       taskSetId: source.taskSetId,
@@ -2029,30 +2102,34 @@ export async function createApp(overrides = {}) {
   }));
 
   // Minimum basis: the smallest run set that gives every version shared
-  // measurements in the strongest task set (core tasks, iterations 1-2).
+  // measurements in the strongest task set (at least five rounds per task).
   app.get('/api/results/equalize-minimum', wrap(async (req, res) => {
     const groupId = String(req.query.groupId ?? '');
     const presetId = String(req.query.presetId ?? '');
     if (!groupId || !presetId) throw httpError(400, 'groupId and presetId are required');
-    res.json(minimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId, presetId));
+    res.json(await withUpstreamMinimum(
+      minimumBasisPlan(jobsForPlanning(), store.listGroups(true), groupId, presetId, req.query.setKey || null, req.query.scope || null),
+      groupId, presetId, req.query.scope || null));
   }));
 
   app.post('/api/results/equalize-minimum', wrap(async (req, res) => {
     requireFields(req.body, ['groupId', 'presetId']);
     const groupId = String(req.body.groupId);
     const presetId = String(req.body.presetId);
-    const plan = minimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId, presetId);
+    const plan = await withUpstreamMinimum(
+      minimumBasisPlan(jobsForPlanning(), store.listGroups(true), groupId, presetId, req.body.setKey || null, req.body.scope || null),
+      groupId, presetId, req.body.scope || null);
     if (!plan.primarySet) throw httpError(404, 'no task set with measurements for this configuration or its group');
     const needing = plan.versions.filter((v) => v.missing.length);
     if (!needing.length) throw httpError(409, `every version already has the minimum basis in ${plan.primarySet.setName}`);
-    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey);
+    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey, req.body.scope || null);
     const jobs = [];
     for (const version of needing) {
       const { slots } = pendingForVersion(coverage, presetId, version.versionId);
-      const missing = version.missing.filter((m) => !slots.has(m.ordinal + '|' + m.iteration));
+      const missing = remainingSlots(version.missing, slots);
       if (!missing.length) continue;
       jobs.push(await createEqualizeJob({
-        groupId, presetId, versionId: version.versionId, setKey: plan.primarySet.setKey, missing,
+        groupId, presetId, versionId: version.versionId, setKey: plan.primarySet.setKey, missing, scope: req.body.scope || null,
       }));
     }
     if (!jobs.length) throw httpError(409, 'the missing tests are already covered by queued or running jobs');
@@ -2096,9 +2173,9 @@ export async function createApp(overrides = {}) {
     return commits;
   }
 
-  async function withUpstreamVersions(plan, groupId) {
+  async function withUpstreamVersions(plan, groupId, scope = null) {
     if (!plan.primarySet) return plan;
-    const allSlots = (plan.primarySet.coreOrdinals ?? []).flatMap((o) => [1, 2].map((i) => ({ ordinal: o, iteration: i })));
+    const allSlots = (plan.primarySet.coreOrdinals ?? []).flatMap(o => Array.from({ length: plan.primarySet.targets[o] }, (_,i) => ({ ordinal: o, iteration: i+1 })));
     if (!allSlots.length) return plan;
     let coverage = null;
     for (const entry of plan.presets) {
@@ -2115,43 +2192,85 @@ export async function createApp(overrides = {}) {
       const newer = newerSources(current, measured);
       if (!newer.length) continue;
       entry.upstreamNewer = true;
+      // The run freezes the preset's current setup, so it executes with
+      // the preset's current provider/model, not the measured snapshot's.
+      entry.provider = preset.provider ?? null;
+      entry.modelId = preset.modelId ?? null;
       entry.newerSources = newer;
       entry.missing = allSlots;
       entry.missingCount = allSlots.length;
-      coverage ??= pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey);
+      coverage ??= pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey, scope);
       const pend = pendingForVersion(coverage, entry.presetId, null);
-      entry.pendingCount = allSlots.filter((m) => pend.slots.has(m.ordinal + '|' + m.iteration)).length;
+      entry.pendingCount = allSlots.length - remainingSlots(allSlots, pend.slots).length;
       entry.pendingJobIds = entry.pendingCount ? pend.jobIds : [];
     }
+    return plan;
+  }
+
+  // Per-configuration plan: when the newest measured version's source has
+  // moved, append a synthetic upstream entry (0% coverage, every core slot
+  // missing). Its null versionId makes the POST freeze the preset's current
+  // setup, exactly like a never-measured configuration.
+  async function withUpstreamMinimum(plan, groupId, presetId, scope = null) {
+    if (!plan.primarySet || !plan.versions.length) return plan;
+    if (plan.versions.some(v => v.upstreamNewer || v.unmeasured)) return plan;
+    const preset = store.getPreset(presetId);
+    if (!preset) return plan;
+    const newest = [...plan.versions].sort((a, b) => b.version - a.version)[0];
+    const current = await currentSourceCommits(preset);
+    if (!current.size) return plan;
+    const measured = [
+      ...(newest.revisions ?? []).filter((r) => r.commit).map((r) => ({ source: r.source, commit: String(r.commit) })),
+      ...(newest.packages ?? []).filter((p) => p.commit).map((p) => ({ source: p.source, commit: String(p.commit) })),
+      ...(newest.globalInstructions?.commit ? [{ source: newest.globalInstructions.source, commit: String(newest.globalInstructions.commit) }] : []),
+    ];
+    const newer = newerSources(current, measured);
+    if (!newer.length) return plan;
+    const allSlots = (plan.primarySet.coreOrdinals ?? []).flatMap(o => Array.from({ length: plan.primarySet.targets[o] }, (_, i) => ({ ordinal: o, iteration: i + 1 })));
+    if (!allSlots.length) return plan;
+    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey, scope);
+    const pend = pendingForVersion(coverage, presetId, null);
+    const pendingCount = allSlots.length - remainingSlots(allSlots, pend.slots).length;
+    plan.versions.push({
+      versionId: null, version: newest.version + 1, upstreamNewer: true, newerSources: newer,
+      isNewest: false, isRepresentative: false,
+      provider: preset.provider ?? null, modelId: preset.modelId ?? null,
+      revisions: [], packages: [], globalInstructions: null,
+      coveragePct: 0, coveredTasks: 0, missing: allSlots, missingCount: allSlots.length,
+      pendingCount, pendingJobIds: pendingCount ? pend.jobIds : [],
+    });
+    plan.versions.sort((a, b) => a.version - b.version);
     return plan;
   }
 
   app.get('/api/results/equalize-group-minimum', wrap(async (req, res) => {
     const groupId = String(req.query.groupId ?? '');
     if (!groupId) throw httpError(400, 'groupId is required');
+    const setKey = req.query.setKey ? String(req.query.setKey) : null;
     res.json(await withUpstreamVersions(
-      groupMinimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId), groupId));
+      groupMinimumBasisPlan(jobsForPlanning(), store.listGroups(true), groupId, setKey, req.query.scope || null), groupId, req.query.scope || null));
   }));
 
   app.post('/api/results/equalize-group-minimum', wrap(async (req, res) => {
     requireFields(req.body, ['groupId']);
     const groupId = String(req.body.groupId);
     const plan = await withUpstreamVersions(
-      groupMinimumBasisPlan(store.jobsForResults(), store.listGroups(true), groupId), groupId);
+      groupMinimumBasisPlan(jobsForPlanning(), store.listGroups(true), groupId,
+        req.body.setKey ? String(req.body.setKey) : null, req.body.scope || null), groupId, req.body.scope || null);
     if (!plan.primarySet) throw httpError(404, 'no task set with measurements for this group');
     const needing = plan.presets.filter((p) => p.missing.length);
     if (!needing.length) throw httpError(409, `every newest version already has the minimum basis in ${plan.primarySet.setName}`);
-    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey);
+    const coverage = pendingCoverage(store.jobsForResults(), store.listGroups(true), groupId, plan.primarySet.setKey, req.body.scope || null);
     const jobs = [];
     for (const preset of needing) {
       // A newer source version has no frozen snapshot yet: freeze the
       // current setup, exactly like a never-measured configuration.
       const versionId = preset.upstreamNewer ? null : preset.versionId;
       const { slots } = pendingForVersion(coverage, preset.presetId, versionId);
-      const missing = preset.missing.filter((m) => !slots.has(m.ordinal + '|' + m.iteration));
+      const missing = remainingSlots(preset.missing, slots);
       if (!missing.length) continue;
       jobs.push(await createEqualizeJob({
-        groupId, presetId: preset.presetId, versionId, setKey: plan.primarySet.setKey, missing,
+        groupId, presetId: preset.presetId, versionId, setKey: plan.primarySet.setKey, missing, scope: req.body.scope || null,
       }));
     }
     if (!jobs.length) throw httpError(409, 'the missing tests are already covered by queued or running jobs');
@@ -2168,8 +2287,7 @@ export async function createApp(overrides = {}) {
       const jobIds = new Set((item?.runs ?? []).map((run) => run.id));
       jobs = jobs.filter((job) => jobIds.has(job.id));
     }
-    const orderJobs = partitionArchivedJobs(store.jobsForResults()).visible
-      .filter((j) => TERMINAL_JOB_STATUSES.has(j.status));
+    const orderJobs = partitionArchivedJobs(store.jobsForResults()).visible;
     res.json(skillAndExtensionVersions(jobs, orderJobs));
   }));
 
@@ -2238,7 +2356,7 @@ export async function createApp(overrides = {}) {
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const created = await createApp();
+  const created = await createApp(process.argv.includes('--dev') ? { dev: true } : {});
   const server = created.app.listen(created.settings.port, created.settings.host, () => {
     console.log(`pi-benchmark-webtool listening on http://${created.settings.host}:${created.settings.port}`);
     console.log(`corpus: ${created.corpus.status().available ? `${created.corpus.problemCount} problems @ ${created.corpus.revision}` : `unavailable (${created.corpus.error})`}`);

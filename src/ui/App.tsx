@@ -5,8 +5,7 @@ import { SideNav, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav
 import { ChartNoAxesColumn, CircleHelp, Layers3, ListChecks, Menu, Pi, Play, Radio, SlidersHorizontal, X } from 'lucide-react';
 import { VStack } from '@astryxdesign/core/VStack';
 import { HStack } from '@astryxdesign/core/HStack';
-import { EmptyNotice, HelpDialog, usePolling } from './components';
-import { apiGet } from './api';
+import { EmptyNotice, HelpDialog } from './components';
 import JobsPage from './pages/JobsPage';
 import JobDetailPage from './pages/JobDetailPage';
 import ExecutionDetailPage from './pages/ExecutionDetailPage';
@@ -30,18 +29,8 @@ const SECTIONS = [
   ] },
 ];
 const SHORTCUT_PATHS = ['/jobs', '/run', '/task-sets', '/configurations', '/results', '/jobs/history', '/configurations/groups'];
-// Same variants as JobStatusBadge, so the Run icon pulses in the colour
-// of the job status it reflects (info while running, warning/error when
-// the latest finished job did not complete cleanly, success when it did).
-const RUN_STATUS_VARIANT: Record<string, string> = {
-  waiting: 'neutral', running: 'info', cancelling: 'warning',
-  completed: 'success', partly_completed: 'warning', cancelled: 'error', interrupted: 'warning',
-};
 
-function routeFor(rawPath: string) {
-  const [pathname, query = ''] = rawPath.split('?');
-  const params = new URLSearchParams(query);
-  if (pathname === '/' || pathname === '') return { name: 'results' as const };
+function routeFor(pathname: string, params: URLSearchParams) {
   if (pathname === '/jobs') return { name: 'jobs-active' as const };
   if (pathname === '/jobs/history') return { name: 'jobs-history' as const };
   if (pathname === '/jobs/archive') return { name: 'jobs-archive' as const };
@@ -113,30 +102,13 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [navigate]);
 
-  const route = routeFor(path);
-  const pathname = path.split('?')[0] === '/' ? '/results' : path.split('?')[0];
-  const params = new URLSearchParams(path.split('?')[1]);
+  const [rawPath, query] = path.split('?');
+  const pathname = rawPath === '/' ? '/results' : rawPath;
+  const params = new URLSearchParams(query);
+  const route = routeFor(pathname, params);
   const isActive = (target: string) => target === '/configurations' ? pathname === target || pathname.startsWith('/configurations/presets/') : target === pathname
     || (target === '/jobs' && (pathname.startsWith('/executions/') || pathname.startsWith('/jobs/')))
     || (target !== '/jobs' && pathname.startsWith(target + '/'));
-
-  // Run nav icon state: current job status if any job is active, else the
-  // status of the most recently finished job. Completed stays static;
-  // every other status pulses.
-  const { data: jobStates } = usePolling<any>(async () => {
-    const [active, finished] = await Promise.all([
-      apiGet('/api/jobs?state=active&limit=20'),
-      apiGet('/api/jobs?state=finished&limit=5'),
-    ]);
-    return { active: active.items ?? [], finished: finished.items ?? [] };
-  }, 5000, true);
-  const activeJobs = jobStates?.active ?? [];
-  const latestFinished = [...(jobStates?.finished ?? [])]
-    .sort((a: any, b: any) => String(b.endedAt ?? b.createdAt).localeCompare(String(a.endedAt ?? a.createdAt)))[0];
-  const runStatus = activeJobs.find((j: any) => j.status === 'cancelling')?.status
-    ?? activeJobs.find((j: any) => j.status === 'running')?.status
-    ?? activeJobs.find((j: any) => j.status === 'waiting')?.status
-    ?? (latestFinished && RUN_STATUS_VARIANT[latestFinished.status] ? latestFinished.status : null);
 
   let page: ReactNode;
   switch (route.name) {
@@ -178,9 +150,7 @@ export default function App() {
     <SideNavSection title={section.title} key={section.title}>
       {section.items.map(({ path, label, icon: Glyph }) => (
         <SideNavItem key={path} label={label} href={path} size="lg" isSelected={isActive(path)}
-          icon={path === '/jobs' && runStatus ? (
-            <span className={`run-status-icon run-status-${RUN_STATUS_VARIANT[runStatus]}${runStatus !== 'completed' ? ' run-status-pulse' : ''}`}><Glyph /></span>
-          ) : <Glyph />}
+          icon={<Glyph />}
           onClick={e => {
             if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
             e.preventDefault();
